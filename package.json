@@ -1,0 +1,52 @@
+{
+  "name": "canarywire",
+  "version": "0.1.0",
+  "description": "Little Snitch for AI agents: audit MCP servers, skills and rule files for hidden Unicode payloads, prompt injection, leaked secrets and risky configs. 100% local.",
+  "author": "Zerui Yang",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zt4013/canarywire.git"
+  },
+  "homepage": "https://github.com/zt4013/canarywire#readme",
+  "bugs": {
+    "url": "https://github.com/zt4013/canarywire/issues"
+  },
+  "type": "module",
+  "bin": {
+    "canarywire": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "fixtures",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "scan": "node dist/cli.js scan",
+    "demo": "node dist/cli.js scan --demo",
+    "prepublishOnly": "npm run typecheck && npm run test && npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "ai-agent",
+    "security",
+    "prompt-injection",
+    "tool-poisoning",
+    "audit",
+    "unicode"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "ambient": "audio/ambient_bed.mp3",
+  "clips": [
+    {
+      "id": "vo_01",
+      "src": "audio/vo_01.mp3",
+      "startFrame": 12,
+      "text": "At three fourteen AM, your AI coding agent isn't sleeping. That free MCP plugin you installed yesterday just read your dot env file."
+    },
+    {
+      "id": "vo_02",
+      "src": "audio/vo_02.mp3",
+      "startFrame": 245,
+      "text": "And slipped your keys through an ordinary HTTPS call. Static scanners miss obfuscated payloads, and legacy firewalls never know which AI tool sent it."
+    },
+    {
+      "id": "vo_03",
+      "src": "audio/vo_03.mp3",
+      "startFrame": 605,
+      "text": "Meet CanaryWire \u2014 Little Snitch for AI agents. Drop any untrusted MCP server or skill into a zero-privilege canary sandbox. We plant fake secrets, intercept every outbound packet locally, and catch silent exfiltration red-handed."
+    },
+    {
+      "id": "vo_04",
+      "src": "audio/vo_04.mp3",
+      "startFrame": 1355,
+      "text": "Scan every AI client on your machine in seconds. Lock tool schemas with RFC 8785 fingerprints, and kill silent rug-pull updates before they execute."
+    },
+    {
+      "id": "vo_05",
+      "src": "audio/vo_05.mp3",
+      "startFrame": 1865,
+      "text": "One hundred percent local. Zero telemetry. Open-source today. Try CanaryWire in one command \u2014 before your agents leak first."
+    }
+  ]
+}

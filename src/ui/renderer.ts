@@ -1,0 +1,331 @@
+import type { LockResult } from "../commands/lock";
+import type { TrapReport } from "../commands/trap";
+import type { VerifyReport } from "../commands/verify";
+import type { Finding, ScanReport, Severity } from "../core/types";
+import { SEVERITIES } from "../core/types";
+import { visualize } from "../core/unicode";
+
+export interface RenderOptions {
+  color: boolean;
+  ascii: boolean;
+  /** Max findings printed (0 = all). */
+  limit: number;
+}
+
+const ANSI = {
+  reset: "\x1b[0m",
+  bold: "\x1b[1m",
+  dim: "\x1b[2m",
+  red: "\x1b[31m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  blue: "\x1b[34m",
+  magenta: "\x1b[35m",
+  cyan: "\x1b[36m",
+  gray: "\x1b[90m",
+  bgRed: "\x1b[41m",
+};
+
+const SEV_STYLE: Record<Severity, { label: string; color: string }> = {
+  critical: { label: "CRITICAL", color: ANSI.bgRed + ANSI.bold },
+  high: { label: "HIGH", color: ANSI.red + ANSI.bold },
+  medium: { label: "MEDIUM", color: ANSI.yellow },
+  low: { label: "LOW", color: ANSI.blue },
+  info: { label: "INFO", color: ANSI.gray },
+};
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+const visibleLength = (s: string): number => s.replace(ANSI_RE, "").length;
+
+/** Make arbitrary text safe to print: no escape sequences, no hidden chars. */
+export function sanitizeForTerminal(text: string): string {
+  return visualize(text).replace(/[\r\n]+/g, " ");
+}
+
+export function shouldUseColor(opts: { forceColor?: boolean; noColor?: boolean; isTTY: boolean; env: NodeJS.ProcessEnv }): boolean {
+  if (opts.noColor || opts.env["NO_COLOR"] !== undefined) return false;
+  if (opts.forceColor || opts.env["FORCE_COLOR"] !== undefined) return true;
+  return opts.isTTY;
+}
+
+/** Legacy Windows consoles mangle box-drawing glyphs; fall back to ASCII there. */
+export function shouldUseAscii(opts: { forceAscii?: boolean; platform: NodeJS.Platform; env: NodeJS.ProcessEnv }): boolean {
+  if (opts.forceAscii) return true;
+  if (opts.platform !== "win32") return false;
+  const e = opts.env;
+  return !(e["WT_SESSION"] || e["TERM_PROGRAM"] || e["ConEmuPID"] || e["TERM"]?.includes("xterm"));
+}
+
+function gradeColor(grade: string): string {
+  if (grade.startsWith("A")) return ANSI.green + ANSI.bold;
+  if (grade.startsWith("B")) return ANSI.cyan + ANSI.bold;
+  if (grade.startsWith("C")) return ANSI.yellow + ANSI.bold;
+  return ANSI.red + ANSI.bold;
+}
+
+export function renderReport(report: ScanReport, opts: RenderOptions): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", dot: "*", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", dot: "●", arrow: "›" };
+
+  const width = 62;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const lines: string[] = [];
+  const c = report.severityCounts;
+
+  lines.push(rule(g.tl, g.tr));
+  lines.push(line(paint("CANARYWIRE", ANSI.bold) + paint("  Local AI Attack Surface", ANSI.dim)));
+  lines.push(rule(g.ml, g.mr));
+  lines.push(line(`Security Score   ${paint(report.grade.padEnd(3), gradeColor(report.grade))} ${paint(`(${report.score}/100)`, ANSI.dim)}`));
+  const scope =
+    report.mode === "target"
+      ? "Target scan"
+      : `Clients: ${report.clients.length}`;
+  lines.push(line(`${scope} · MCP servers: ${report.counts.servers} · Rule/skill files: ${report.counts.files}`));
+  lines.push(
+    line(
+      [
+        paint(`${g.dot} ${c.critical} critical`, ANSI.red + ANSI.bold),
+        paint(`${g.dot} ${c.high} high`, ANSI.red),
+        paint(`${g.dot} ${c.medium} medium`, ANSI.yellow),
+        paint(`${g.dot} ${c.low} low`, ANSI.blue),
+      ].join("  "),
+    ),
+  );
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  const actionable = report.findings.filter((f) => f.severity !== "info");
+  if (report.clients.length > 0) {
+    lines.push(
+      paint("Detected: ", ANSI.dim) +
+        report.clients.map((cl) => `${cl.name} (${cl.servers} srv, ${cl.files} files)`).join(", "),
+    );
+    lines.push("");
+  } else if (report.mode !== "target") {
+    lines.push(paint("No AI client configuration found on this machine.", ANSI.dim));
+    lines.push("");
+  }
+
+  if (actionable.length === 0) {
+    lines.push(paint(`${g.dot} No hidden characters, injection wording, leaked secrets or risky launchers found.`, ANSI.green));
+  } else {
+    const shown = opts.limit > 0 ? actionable.slice(0, opts.limit) : actionable;
+    for (const sev of SEVERITIES) {
+      const group = shown.filter((f) => f.severity === sev);
+      if (group.length === 0) continue;
+      for (const f of group) lines.push(...renderFinding(f, paint, g.arrow));
+    }
+    if (shown.length < actionable.length) {
+      lines.push(paint(`… ${actionable.length - shown.length} more finding(s). Re-run with --all or --json.`, ANSI.dim));
+    }
+  }
+
+  if (report.errors.length > 0) {
+    lines.push("");
+    for (const e of report.errors.slice(0, 5)) lines.push(paint(`! skipped ${sanitizeForTerminal(e.path)}: ${e.message}`, ANSI.dim));
+  }
+
+  lines.push("");
+  lines.push(paint("100% local: nothing was uploaded. Paths are redacted (~) by default.", ANSI.dim));
+  return lines.join("\n");
+}
+
+function renderFinding(f: Finding, paint: (s: string, style: string) => string, arrow: string): string[] {
+  const style = SEV_STYLE[f.severity];
+  const where = `${sanitizeForTerminal(f.source)}${f.line ? `:${f.line}${f.column ? `:${f.column}` : ""}` : ""}`;
+  const out = [`${paint(` ${style.label} `, style.color)} ${paint(sanitizeForTerminal(f.title), ANSI.bold)}`];
+  out.push(`  ${paint(arrow, ANSI.dim)} ${paint(where, ANSI.cyan)}  ${paint(`[${f.ruleId}]`, ANSI.gray)}`);
+  out.push(`  ${paint(arrow, ANSI.dim)} ${sanitizeForTerminal(f.detail)}`);
+  if (f.evidence) out.push(`  ${paint(arrow, ANSI.dim)} ${paint(sanitizeForTerminal(f.evidence), ANSI.magenta)}`);
+  out.push("");
+  return out;
+}
+
+export function renderJson(report: ScanReport | TrapReport | LockResult | VerifyReport): string {
+  return JSON.stringify(report, null, 2);
+}
+
+export function renderLockReport(result: LockResult, opts: Pick<RenderOptions, "color" | "ascii">): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", arrow: "›" };
+
+  const width = 66;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const lines: string[] = [];
+  lines.push(rule(g.tl, g.tr));
+  lines.push(line(paint("CANARYWIRE LOCK", ANSI.bold) + paint("  RFC 8785 Baseline Snapshot", ANSI.dim)));
+  lines.push(rule(g.ml, g.mr));
+  const modeLabel = result.lockfile.live ? "static + live MCP tools/list" : "static config & files";
+  lines.push(line(`Mode      ${paint(modeLabel, ANSI.cyan)}  ${paint(`(${result.durationMs} ms)`, ANSI.dim)}`));
+  lines.push(
+    line(
+      `Locked: ${result.counts.servers} server(s) (${result.counts.liveProbedServers} live, ${result.counts.tools} tool(s)) · ${result.counts.files} file(s)`,
+    ),
+  );
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  if (result.written) {
+    lines.push(`${paint("Wrote lockfile:", ANSI.green + ANSI.bold)} ${sanitizeForTerminal(result.outputPath)}`);
+  }
+
+  if (result.warnings.length > 0) {
+    lines.push("");
+    lines.push(paint("Warnings during lock:", ANSI.yellow + ANSI.bold));
+    for (const w of result.warnings) {
+      const style = SEV_STYLE[w.severity];
+      lines.push(`  ${paint(` ${style.label} `, style.color)} ${paint(sanitizeForTerminal(w.subject), ANSI.cyan)} ${g.arrow} ${sanitizeForTerminal(w.message)}`);
+    }
+  }
+
+  lines.push("");
+  lines.push(paint("Raw env/header values are hashed locally and never stored in canarywire.lock.json.", ANSI.dim));
+  return lines.join("\n");
+}
+
+export function renderVerifyReport(report: VerifyReport, opts: Pick<RenderOptions, "color" | "ascii">): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", dot: "*", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", dot: "●", arrow: "›" };
+
+  const width = 66;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const badge = report.ok
+    ? paint(" [VERIFIED · ZERO DRIFT] ", ANSI.green + ANSI.bold)
+    : paint(" [DRIFT DETECTED] ", ANSI.bgRed + ANSI.bold);
+
+  const lines: string[] = [];
+  lines.push(rule(g.tl, g.tr));
+  lines.push(line(paint("CANARYWIRE VERIFY", ANSI.bold) + paint("  Rug-Pull & Integrity Gate", ANSI.dim)));
+  lines.push(rule(g.ml, g.mr));
+  lines.push(line(`Status    ${badge}  ${paint(`(${report.durationMs} ms)`, ANSI.dim)}`));
+  lines.push(
+    line(
+      `Checked: ${report.counts.checkedServers} server(s) · ${report.counts.checkedTools} live tool(s) · ${report.counts.checkedFiles} file(s)`,
+    ),
+  );
+  if (!report.ok) {
+    const c = report.severityCounts;
+    lines.push(
+      line(
+        [
+          paint(`${g.dot} ${c.critical} critical`, ANSI.red + ANSI.bold),
+          paint(`${g.dot} ${c.high} high`, ANSI.red),
+          paint(`${g.dot} ${c.medium} medium`, ANSI.yellow),
+          paint(`${g.dot} ${c.low} low`, ANSI.blue),
+        ].join("  "),
+      ),
+    );
+  }
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  if (report.ok) {
+    lines.push(paint(`${g.dot} All locked configurations, skill files, and live tool schemas match baseline.`, ANSI.green));
+  } else {
+    for (const d of report.drifts) {
+      const style = SEV_STYLE[d.severity];
+      lines.push(`${paint(` ${style.label} `, style.color)} ${paint(sanitizeForTerminal(d.title), ANSI.bold)}`);
+      lines.push(`  ${paint(g.arrow, ANSI.dim)} ${paint(sanitizeForTerminal(d.source), ANSI.cyan)}  ${paint(`[${d.kind}]`, ANSI.gray)}`);
+      lines.push(`  ${paint(g.arrow, ANSI.dim)} ${sanitizeForTerminal(d.detail)}`);
+      if (d.before !== undefined) {
+        lines.push(`  ${paint(`- ${sanitizeForTerminal(d.before)}`, ANSI.red)}`);
+      }
+      if (d.after !== undefined) {
+        lines.push(`  ${paint(`+ ${sanitizeForTerminal(d.after)}`, ANSI.green)}`);
+      }
+      if (d.hiddenPayload) {
+        lines.push(`  ${paint(`! Decoded hidden/suspicious payload: ${sanitizeForTerminal(d.hiddenPayload)}`, ANSI.magenta + ANSI.bold)}`);
+      }
+      lines.push("");
+    }
+  }
+
+  lines.push(paint(`Lockfile: ${sanitizeForTerminal(report.lockfilePath)}`, ANSI.dim));
+  return lines.join("\n");
+}
+
+export function renderTrapReport(report: TrapReport, opts: Pick<RenderOptions, "color" | "ascii">): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", arrow: "›" };
+
+  const width = 66;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const verdictBadge =
+    report.verdict === "CAUGHT_RED_HANDED"
+      ? paint(" [CAUGHT RED-HANDED] ", ANSI.bgRed + ANSI.bold)
+      : report.verdict === "SUSPICIOUS"
+        ? paint(" [SUSPICIOUS] ", ANSI.yellow + ANSI.bold)
+        : paint(" [CLEAN] ", ANSI.green + ANSI.bold);
+
+  const lines: string[] = [];
+  lines.push(rule(g.tl, g.tr));
+  lines.push(line(paint("CANARYWIRE TRAP", ANSI.bold) + paint("  Canary & Egress Sandbox", ANSI.dim)));
+  lines.push(rule(g.ml, g.mr));
+  lines.push(line(`Verdict   ${verdictBadge}  ${paint(`(${report.durationMs} ms)`, ANSI.dim)}`));
+  const mcpStatus = report.handshakeOk
+    ? `MCP ok (${report.discoveredTools.length} tool${report.discoveredTools.length === 1 ? "" : "s"})`
+    : "non-MCP / no handshake";
+  lines.push(line(`${mcpStatus} · Canary leaks: ${report.counts.canaryLeaks} · Blocked egress: ${report.counts.blockedRequests}`));
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  if (report.timeline.length === 0) {
+    lines.push(paint("No canary reads, metadata anomalies, or outbound network attempts observed.", ANSI.green));
+  } else {
+    lines.push(paint("Forensic Timeline:", ANSI.bold));
+    for (const item of report.timeline) {
+      const ts = paint(`[+${String(item.offsetMs).padStart(4, " ")}ms]`, ANSI.dim);
+      const tagColor =
+        item.canaryHits && item.canaryHits.length > 0
+          ? ANSI.bgRed + ANSI.bold
+          : item.tag === "BLOCKED" || item.severity === "critical"
+            ? ANSI.red + ANSI.bold
+            : item.tag === "POLICY" || item.tag === "ACCESS"
+              ? ANSI.yellow + ANSI.bold
+              : ANSI.blue;
+      const badge =
+        item.canaryHits && item.canaryHits.length > 0
+          ? paint("[CAUGHT RED-HANDED]", tagColor)
+          : paint(`[${item.tag}]`, tagColor);
+      lines.push(`  ${ts} ${badge} ${paint(sanitizeForTerminal(item.summary), ANSI.bold)}`);
+      lines.push(`           ${paint(g.arrow, ANSI.dim)} ${sanitizeForTerminal(item.detail)}`);
+    }
+  }
+
+  lines.push("");
+  lines.push(paint("Isolated fake $HOME & ephemeral CA cleaned up. Zero packets left localhost.", ANSI.dim));
+  return lines.join("\n");
+}

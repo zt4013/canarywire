@@ -1,0 +1,29 @@
+{
+  "name": "canarywire-launch-video",
+  "version": "0.1.0",
+  "private": true,
+  "description": "75-second cinematic English launch film for CanaryWire (Remotion + React Three Fiber 3D)",
+  "scripts": {
+    "capture": "node scripts/capture-footage.mjs",
+    "audio": "python scripts/generate-audio.py",
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts CanaryWireLaunch1080p out/canarywire_launch_75s_1080p.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p",
+    "render:shorts": "remotion render src/index.ts CanaryWireShorts out/canarywire_launch_75s_shorts.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@react-three/fiber": "^8.17.10",
+    "@remotion/cli": "^4.0.240",
+    "@remotion/three": "^4.0.549",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.240",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@types/three": "^0.170.0",
+    "typescript": "^5.7.2"
+  }
+}

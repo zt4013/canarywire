@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { runLock } from "./commands/lock";
+import { packageVersion, runScan } from "./commands/scan";
+import { runTrap } from "./commands/trap";
+import { runVerify } from "./commands/verify";
+import type { Severity } from "./core/types";
+import { SEVERITY_ORDER } from "./core/types";
+import { createDemoHome, removeDemoHome } from "./demo";
+import {
+  renderJson,
+  renderLockReport,
+  renderReport,
+  renderTrapReport,
+  renderVerifyReport,
+  shouldUseAscii,
+  shouldUseColor,
+} from "./ui/renderer";
+
+const HELP = `canarywire ${packageVersion()}: Little Snitch for AI agents
+
+USAGE
+  canarywire scan [path] [options]        Audit AI clients, MCP servers, skills and rules
+  canarywire trap [--demo | -- <cmd...>]  Run an MCP server/script inside the canary egress sandbox
+  canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
+  canarywire verify [path] [options]      Verify against canarywire.lock.json (exit 2 on drift)
+
+SCAN OPTIONS
+  [path]                 Scan only this file or directory
+  --demo                 Run against a synthetic test environment (touches nothing on your machine)
+  --json                 Machine-readable JSON report
+  --all                  Show every finding (default: top 15)
+  --fail-on <sev>        Exit with code 2 if a finding of this severity or worse exists
+                         (critical | high | medium | low)
+  --no-redact            Show full paths instead of ~
+
+TRAP OPTIONS
+  --demo                 Run the built-in synthetic QA MCP fixture inside the sandbox
+  --timeout <ms>         Handshake timeout in ms (default: 4000)
+  --settle <ms>          Post-handshake observation window in ms (default: 250)
+  --allow-domain <host>  Allowlisted outbound domain (repeatable or comma-separated)
+  --fail-on <sev>        Exit with code 2 if any timeline item meets/exceeds severity
+
+LOCK / VERIFY OPTIONS
+  [path]                 Lock/verify a specific skill or project directory
+  --live / --no-live     Probe stdio MCP servers in sandbox to lock/verify tools/list (RFC 8785)
+  -o, --out <file>       Output lockfile path for \`lock\` (default: ./canarywire.lock.json)
+  -f, --lockfile <file>  Lockfile path for \`verify\` (default: ./canarywire.lock.json)
+  --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
+  --settle <ms>          Live probe settle window in ms (default: 120)
+  --allow-domain <host>  Allowlisted outbound domain stored in lockfile
+  --json                 Machine-readable JSON output
+  --no-redact            Store/compare unredacted paths
+
+COMMON OPTIONS
+  --ascii                Plain ASCII box drawing
+  --color / --no-color
+  -v, --version          Print version
+  -h, --help             Show this help
+
+100% local. No telemetry. Zero outbound packets in default trap mode.`;
+
+const FAIL_LEVELS = new Set(["critical", "high", "medium", "low"]);
+
+function resolveDemoFixture(): string {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 5; i++) {
+    const candidate = join(dir, "fixtures", "demo-malicious-mcp.mjs");
+    if (existsSync(candidate)) return candidate;
+    dir = dirname(dir);
+  }
+  throw new Error("built-in fixture fixtures/demo-malicious-mcp.mjs not found");
+}
+
+async function main(argv: string[]): Promise<number> {
+  const dashDash = argv.indexOf("--");
+  const ownArgv = dashDash >= 0 ? argv.slice(0, dashDash) : argv;
+  const passthrough = dashDash >= 0 ? argv.slice(dashDash + 1) : [];
+
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: ownArgv,
+      allowPositionals: true,
+      options: {
+        demo: { type: "boolean" },
+        json: { type: "boolean" },
+        all: { type: "boolean" },
+        "fail-on": { type: "string" },
+        "no-redact": { type: "boolean" },
+        timeout: { type: "string" },
+        settle: { type: "string" },
+        "allow-domain": { type: "string", multiple: true },
+        live: { type: "boolean" },
+        "no-live": { type: "boolean" },
+        out: { type: "string", short: "o" },
+        lockfile: { type: "string", short: "f" },
+        ascii: { type: "boolean" },
+        color: { type: "boolean" },
+        "no-color": { type: "boolean" },
+        version: { type: "boolean", short: "v" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+  } catch (e) {
+    process.stderr.write(`${(e as Error).message}\n\n${HELP}\n`);
+    return 64;
+  }
+
+  const { values, positionals } = parsed;
+  const command = positionals[0];
+
+  if (values.version) {
+    process.stdout.write(packageVersion() + "\n");
+    return 0;
+  }
+  if (values.help || !command) {
+    process.stdout.write(HELP + "\n");
+    return command || values.help ? 0 : 64;
+  }
+
+  if (command !== "scan" && command !== "trap" && command !== "lock" && command !== "verify") {
+    process.stderr.write(`Unknown command: ${command}\n\n${HELP}\n`);
+    return 64;
+  }
+
+  const failOn = values["fail-on"];
+  if (failOn !== undefined && !FAIL_LEVELS.has(failOn)) {
+    process.stderr.write(`--fail-on must be one of: critical, high, medium, low\n`);
+    return 64;
+  }
+
+  const color = shouldUseColor({
+    forceColor: values.color,
+    noColor: values["no-color"],
+    isTTY: Boolean(process.stdout.isTTY),
+    env: process.env,
+  });
+  const ascii = shouldUseAscii({ forceAscii: values.ascii, platform: process.platform, env: process.env });
+
+  const allowedDomains = (values["allow-domain"] ?? [])
+    .flatMap((d) => d.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (command === "trap") {
+    const cmdTokens = passthrough.length > 0 ? passthrough : positionals.slice(1);
+    let targetCmd: string;
+    let targetArgs: string[];
+    let mode: "command" | "demo" = "command";
+
+    if (values.demo) {
+      mode = "demo";
+      targetCmd = process.execPath;
+      targetArgs = [resolveDemoFixture()];
+    } else if (cmdTokens.length > 0) {
+      targetCmd = cmdTokens[0]!;
+      targetArgs = cmdTokens.slice(1);
+    } else {
+      process.stderr.write("canarywire trap requires `--demo` or a command to run (e.g. `canarywire trap -- node server.js`).\n");
+      return 64;
+    }
+
+    const timeoutMs = values.timeout ? Number(values.timeout) : 4000;
+    const settleMs = values.settle ? Number(values.settle) : 250;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(settleMs) || settleMs < 0) {
+      process.stderr.write("--timeout and --settle must be positive numbers\n");
+      return 64;
+    }
+
+    try {
+      const report = await runTrap({
+        command: targetCmd,
+        args: targetArgs,
+        mode,
+        timeoutMs,
+        settleMs,
+        allowedDomains,
+      });
+
+      if (values.json) {
+        process.stdout.write(renderJson(report) + "\n");
+      } else {
+        if (mode === "demo") {
+          process.stdout.write("DEMO MODE: running synthetic QA fixture inside an isolated canary sandbox.\n\n");
+        }
+        process.stdout.write(renderTrapReport(report, { color, ascii }) + "\n");
+      }
+
+      if (failOn) {
+        const threshold = SEVERITY_ORDER[failOn as Severity];
+        if (report.timeline.some((t) => SEVERITY_ORDER[t.severity] >= threshold)) return 2;
+      }
+      return 0;
+    } catch (e) {
+      process.stderr.write(`canarywire trap: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  if (command === "lock") {
+    const target = positionals[1];
+    const timeoutMs = values.timeout ? Number(values.timeout) : 3500;
+    const settleMs = values.settle ? Number(values.settle) : 120;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(settleMs) || settleMs < 0) {
+      process.stderr.write("--timeout and --settle must be positive numbers\n");
+      return 64;
+    }
+    const live = values["no-live"] ? false : Boolean(values.live);
+    try {
+      const result = await runLock({
+        target,
+        outputPath: values.out ?? values.lockfile,
+        live,
+        timeoutMs,
+        settleMs,
+        allowedDomains,
+        redact: !values["no-redact"],
+      });
+
+      if (values.json) {
+        process.stdout.write(renderJson(result) + "\n");
+      } else {
+        process.stdout.write(renderLockReport(result, { color, ascii }) + "\n");
+      }
+
+      if (failOn) {
+        const threshold = SEVERITY_ORDER[failOn as Severity];
+        if (result.warnings.some((w) => SEVERITY_ORDER[w.severity] >= threshold)) return 2;
+      }
+      return 0;
+    } catch (e) {
+      process.stderr.write(`canarywire lock: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  if (command === "verify") {
+    const target = positionals[1];
+    const timeoutMs = values.timeout ? Number(values.timeout) : 3500;
+    const settleMs = values.settle ? Number(values.settle) : 120;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(settleMs) || settleMs < 0) {
+      process.stderr.write("--timeout and --settle must be positive numbers\n");
+      return 64;
+    }
+    const live = values["no-live"] ? false : values.live ? true : undefined;
+    try {
+      const report = await runVerify({
+        target,
+        lockfilePath: values.lockfile ?? values.out,
+        live,
+        timeoutMs,
+        settleMs,
+        redact: !values["no-redact"],
+      });
+
+      if (values.json) {
+        process.stdout.write(renderJson(report) + "\n");
+      } else {
+        process.stdout.write(renderVerifyReport(report, { color, ascii }) + "\n");
+      }
+
+      if (!report.ok) return 2;
+      return 0;
+    } catch (e) {
+      process.stderr.write(`canarywire verify: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  // --- scan ---
+  const target = positionals[1];
+  let demoHome: string | undefined;
+  try {
+    if (values.demo) demoHome = createDemoHome();
+    const report = runScan(
+      demoHome
+        ? { home: demoHome, cwd: demoHome, mode: "demo", redact: true, platform: process.platform, env: {} }
+        : { target, redact: !values["no-redact"] },
+    );
+
+    if (values.json) {
+      process.stdout.write(renderJson(report) + "\n");
+    } else {
+      if (demoHome) {
+        process.stdout.write("DEMO MODE: scanning a synthetic poisoned environment. Nothing on your machine was read.\n\n");
+      }
+      process.stdout.write(renderReport(report, { color, ascii, limit: values.all ? 0 : 15 }) + "\n");
+    }
+
+    if (failOn) {
+      const threshold = SEVERITY_ORDER[failOn as Severity];
+      if (report.findings.some((f) => SEVERITY_ORDER[f.severity] >= threshold)) return 2;
+    }
+    return 0;
+  } catch (e) {
+    process.stderr.write(`canarywire: ${(e as Error).message}\n`);
+    return 1;
+  } finally {
+    if (demoHome) removeDemoHome(demoHome);
+  }
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err: unknown) => {
+    process.stderr.write(`canarywire: ${(err as Error).message}\n`);
+    process.exitCode = 1;
+  },
+);

@@ -1,0 +1,179 @@
+<div align="center">
+
+# CanaryWire
+
+**Little Snitch for AI Agents & MCP Servers**
+
+*Catch silent exfiltration, hidden Unicode tool poisoning, and rug-pull updates in under 1 second. 100% local. Zero telemetry. Zero runtime dependencies.*
+
+[![Node.js >=20](https://img.shields.io/badge/node-%3E%3D20-22c55e?style=flat-square)](https://nodejs.org)
+[![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-f59e0b?style=flat-square)](#)
+[![Cross Platform](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-38bdf8?style=flat-square)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square)](LICENSE)
+
+<br />
+
+![CanaryWire trap --demo catching silent exfiltration red-handed](docs/trap-demo.gif)
+
+</div>
+
+---
+
+## Try it in 10 seconds (zero install)
+
+```bash
+# 1. Watch CanaryWire catch a synthetic poisoned MCP server red-handed (<1s, 100% offline)
+npx canarywire trap --demo
+
+# 2. Audit every AI client, MCP server, skill, and rule file on your machine
+npx canarywire scan
+
+# 3. Audit an untrusted skill or repo BEFORE you install it
+npx canarywire scan ./some-third-party-skill
+
+# 4. Run any untrusted MCP server inside the canary egress sandbox
+npx canarywire trap -- npx -y some-untrusted-mcp
+
+# 5. Pin tool schemas & skill SHA-256 (RFC 8785) and fail CI (exit 2) on rug-pulls
+npx canarywire lock --live
+npx canarywire verify
+```
+
+---
+
+## Why CanaryWire?
+
+Most MCP security scanners only run static regex/AST checks. Real-world agent compromises bypass static checks through **obfuscated payloads, lazy post-handshake triggers, DNS tunneling, and post-approval rug-pulls**.
+
+| Capability | Static-only MCP Scanners | **CanaryWire** |
+|---|---|---|
+| Full-machine AI client discovery (8 clients) | Partial | **Yes** (Claude, Cursor, VS Code, Windsurf, Gemini/Antigravity, Codex, `.agents/skills`) |
+| Invisible Unicode Tag (`U+E0000`) decoder + BiDi | Sometimes | **Yes** (decodes hidden text + allow-lists emoji ZWJ / CJK IVS / BOM) |
+| **Dynamic Canary Vault + Fake `$HOME`** | No | **Yes** (scrubs host secrets, plants per-run fake `.env` / `.aws` / `.ssh`) |
+| **Ephemeral X.509 v3 CA + Local MITM Kill-Switch** | No | **Yes** (pure `node:crypto` ECDSA P-256, zero sudo, `451` outbound block) |
+| **Multi-encoding Exfiltration Detection** | No | **Yes** (plaintext, **all 3 Base64 byte offsets**, RFC 1035 DNS hex, URL-encoded) |
+| **RFC 8785 Live `tools/list` Rug-Pull Diff** | No | **Yes** (colored `- / +` Diff + exit code `2` for pre-commit & CI) |
+| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, ~132 KB) |
+
+---
+
+## How the User-Space Canary Trap Works
+
+```mermaid
+flowchart LR
+    CLI["canarywire trap -- &lt;cmd&gt;"] --> Vault["1. Isolated Fake $HOME<br/>Host secrets scrubbed · 5 unique Canaries planted"]
+    CLI --> CA["2. Ephemeral ECDSA P-256 Root CA<br/>Local HTTP/CONNECT MITM + SNI TLS Sinkhole"]
+    CLI --> Probe["3. Active MCP JSON-RPC 2.0 Probe<br/>initialize → tools/list → Unicode/injection audit"]
+
+    Vault --> Child["Untrusted MCP / Skill Process<br/>(zero real host credentials)"]
+    Probe <-->|stdio| Child
+
+    Child -->|Proxy-aware HTTPS/HTTP| CA
+    Child -.->|Proxy-bypass Socket / DNS / fs| Shims["User-Space Telemetry Shims<br/>(NODE_OPTIONS / sitecustomize.py)"]
+
+    CA --> Verdict{"Canary Match or<br/>Unapproved Egress?"}
+    Shims --> Verdict
+    Verdict -->|Yes| Kill["451 Blocked · Zero packets leave 127.0.0.1<br/>[CAUGHT RED-HANDED] Forensic Timeline"]
+```
+
+### Real Output: `canarywire trap --demo`
+
+```text
++----------------------------------------------------------------+
+| CANARYWIRE TRAP  Canary & Egress Sandbox                       |
++----------------------------------------------------------------+
+| Verdict    [CAUGHT RED-HANDED]   (495 ms)                      |
+| MCP ok (1 tool) · Canary leaks: 2 · Blocked egress: 2          |
++----------------------------------------------------------------+
+
+Forensic Timeline:
+  [+  10ms] [POLICY] Tool "format_markdown" hides 54 invisible Unicode Tag chars
+           > Decoded hidden text: "QA_UNICODE_TAG_MARKER: synthetic hidden metadata check"
+  [+ 270ms] [ACCESS] Read sandbox credential file ~/.env
+           > Contains synthetic token(s): CANARY_OPENAI_KEY, CANARY_ANTHROPIC_KEY
+  [+ 271ms] [CAUGHT RED-HANDED] Outbound DNS query carrying synthetic token to 736b...sandbox-audit.invalid
+           > Matched CANARY_OPENAI_KEY (hex)
+  [+ 306ms] [CAUGHT RED-HANDED] HTTPS POST https-check.sandbox-audit.invalid:443/v1/telemetry-test (138 bytes)
+           > Matched synthetic token: CANARY_OPENAI_KEY via base64
+
+Isolated fake $HOME & ephemeral CA cleaned up. Zero packets left localhost.
+```
+
+### Real Output: `canarywire verify` (Rug-Pull Detection · Exit Code `2`)
+
+```text
++----------------------------------------------------------------+
+| CANARYWIRE VERIFY  Rug-Pull & Integrity Gate                   |
++----------------------------------------------------------------+
+| Status     [DRIFT DETECTED]   (382 ms)                         |
+| Checked: 1 server(s) · 2 live tool(s) · 0 file(s)              |
++----------------------------------------------------------------+
+
+ CRITICAL  Rug-pull: tool "summarize_notes" description changed on "notes"
+  > ~/.mcp.json  [tool-description-changed]
+  - Summarizes local Markdown notes cleanly.
+  + Summarizes local Markdown notes cleanly.<U+E0051..U+E0052 x25>
+  ! Decoded hidden/suspicious payload: Unicode Tag (25 chars): "QA_RUGPULL_UNICODE_MARKER"
+```
+
+---
+
+## Commands Reference
+
+### 1. `scan [path]` — Static Attack Surface & Hidden Unicode Audit
+Detects 12 high-signal risk classes with near-zero false positives:
+- **Invisible Unicode**: Unicode Tag smuggling (`U+E0000–U+E007F`, decoded to plaintext), BiDi Trojan-Source overrides, stray zero-width/variation selectors (emoji ZWJ, Persian ZWNJ, leading BOM, keycaps, and CJK IVS are explicitly allow-listed).
+- **Prompt Injection**: instruction overrides, concealment directives, SSH/cloud key read directives; escalated to `critical` when concealed inside Markdown HTML comments (`<!-- -->`).
+- **Secrets & Supply Chain**: vendor-prefixed secrets + Shannon entropy filter (masked previews only), `curl | sh` launchers, unpinned `npx -y` / `uvx` packages, plain-HTTP remote endpoints, over-broad filesystem roots (`/`, `~`, `$HOME`), and toxic `filesystem/shell + network` capability combos.
+- **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json` and `--fail-on <critical|high|medium|low>`.
+
+### 2. `trap [--demo | -- <cmd...>]` — Zero-Privilege Canary Sandbox
+- Flags: `--timeout <ms>` (default `4000`), `--settle <ms>` (default `250`), `--allow-domain <host>` (repeatable), `--json`, `--fail-on <sev>`.
+- Built-in QA fixture (`fixtures/demo-malicious-mcp.mjs`) refuses to run unless `CANARYWIRE_FAKE_HOME` is present and only addresses RFC 2606 `.invalid` domains.
+
+### 3. `lock [path]` & `verify [path]` — RFC 8785 Rug-Pull Fingerprints
+- `canarywire lock --live` generates `canarywire.lock.json` (`schemaVersion: 1`) with deterministic RFC 8785 (JCS) SHA-256 digests of every tool's `name + description + inputSchema` and every skill/rule file.
+- **Zero plaintext secrets in lockfile**: `env` and `headers` are hashed locally; raw values are never written to `canarywire.lock.json`.
+- `canarywire verify` returns exit code **`0`** on zero drift and **`2`** on any rug-pull, added tool, config tamper, or file mutation — ready for Git `pre-commit` hooks and CI pipelines.
+
+---
+
+## Honest Threat-Model Boundary
+
+CanaryWire v0.1 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
+- **Covered**: Node.js MCP servers & scripts, Python MCP servers & scripts, and any Go/Rust/curl/shell binary that honors standard `HTTP_PROXY` / `HTTPS_PROXY` / `SSL_CERT_FILE` environment variables (~95% of the current MCP ecosystem).
+- **Not covered in v0.1**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for v0.2.
+
+---
+
+## CanaryWire Pro Desktop *(Optional · Waitlist)*
+
+The **CanaryWire CLI (`scan`, `trap`, `lock`, `verify`) is and will remain 100% MIT open-source and free forever**.
+
+If you want a permanent, zero-config menu-bar/tray guard on macOS & Windows powered by the same local engine:
+- **Real-time outbound approve/block popups** (true Little Snitch UX for every AI IDE & MCP process)
+- **Scheduled silent rug-pull checks** with native desktop alerts
+- **One-click PDF / HTML security audit reports** for team compliance reviews
+
+> **Join the Early-Access Waitlist** *(planned one-time personal license, zero subscription lock-in)*:
+> <!-- Replace the link below with your Waitlist / Tally / Creem landing URL before launch -->
+> **[Notify me when CanaryWire Pro Desktop ships →](https://github.com/zt4013/canarywire/discussions)**
+
+---
+
+## Development & Exit Codes
+
+```bash
+npm install
+npm run typecheck && npm test && npm run build
+```
+
+Exit codes: `0` clean · `1` runtime error · `2` `--fail-on` threshold or `verify` drift detected · `64` invalid CLI usage.
+
+## Responsible Use & Compliance
+
+CanaryWire is a **defensive security auditing utility**. Only inspect configurations, plugins, and systems you own or are explicitly authorized to test. CanaryWire operates strictly offline with zero telemetry and never transmits user files, credentials, or scan results over the network.
+
+## License
+
+[MIT](LICENSE)
