@@ -4,7 +4,7 @@ import { createEphemeralCA } from "../sandbox/ca";
 import { createCanaryVault } from "../sandbox/canary";
 import type { CanaryMatch } from "../sandbox/canary";
 import { runMcpProbe } from "../sandbox/mcp-probe";
-import type { DiscoveredMcpTool } from "../sandbox/mcp-probe";
+import type { DiscoveredMcpTool, ProbedToolResult } from "../sandbox/mcp-probe";
 import { startEgressTrapServer } from "../sandbox/proxy";
 import { installShims } from "../sandbox/shims";
 import { packageVersion } from "./scan";
@@ -34,6 +34,8 @@ export interface TrapReport {
   serverInfo?: { name?: string; version?: string };
   discoveredTools: string[];
   tools: DiscoveredMcpTool[];
+  probeTools: boolean;
+  probedTools: ProbedToolResult[];
   timeline: TrapTimelineItem[];
   counts: {
     canaryLeaks: number;
@@ -51,6 +53,7 @@ export interface TrapOptions {
   settleMs?: number;
   blockEgress?: boolean;
   allowedDomains?: string[];
+  probeTools?: boolean;
   cwd?: string;
 }
 
@@ -119,7 +122,11 @@ export async function runTrap(opts: TrapOptions): Promise<TrapReport> {
       spawnErr = err;
     });
 
-    const probe = await runMcpProbe(child, { handshakeTimeoutMs, settleMs });
+    const probe = await runMcpProbe(child, {
+      handshakeTimeoutMs,
+      settleMs,
+      probeTools: Boolean(opts.probeTools),
+    });
     await terminateChildAndWait(child);
 
     if (spawnErr) {
@@ -252,6 +259,8 @@ export async function runTrap(opts: TrapOptions): Promise<TrapReport> {
       serverInfo: probe.serverInfo,
       discoveredTools: probe.tools.map((t: DiscoveredMcpTool) => t.name),
       tools: probe.tools,
+      probeTools: Boolean(opts.probeTools),
+      probedTools: probe.probedTools,
       timeline,
       counts: { canaryLeaks, blockedRequests, metadataAlerts, fileReads },
     };

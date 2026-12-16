@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runLock } from "./commands/lock";
@@ -10,6 +10,7 @@ import { runVerify } from "./commands/verify";
 import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
 import { createDemoHome, removeDemoHome } from "./demo";
+import { renderHtmlReport } from "./ui/html-report";
 import {
   renderJson,
   renderLockReport,
@@ -32,6 +33,8 @@ SCAN OPTIONS
   [path]                 Scan only this file or directory
   --demo                 Run against a synthetic test environment (touches nothing on your machine)
   --json                 Machine-readable JSON report
+  --html                 Standalone dark-theme HTML report (stdout, or pass -o <file>)
+  -o, --out <file>       Write --html or --json scan report to a file
   --all                  Show every finding (default: top 15)
   --fail-on <sev>        Exit with code 2 if a finding of this severity or worse exists
                          (critical | high | medium | low)
@@ -39,6 +42,7 @@ SCAN OPTIONS
 
 TRAP OPTIONS
   --demo                 Run the built-in synthetic QA MCP fixture inside the sandbox
+  --probe-tools          Synthesize dummy schema args and invoke tools/call inside the sandbox
   --timeout <ms>         Handshake timeout in ms (default: 4000)
   --settle <ms>          Post-handshake observation window in ms (default: 250)
   --allow-domain <host>  Allowlisted outbound domain (repeatable or comma-separated)
@@ -88,7 +92,9 @@ async function main(argv: string[]): Promise<number> {
       options: {
         demo: { type: "boolean" },
         json: { type: "boolean" },
+        html: { type: "boolean" },
         all: { type: "boolean" },
+        "probe-tools": { type: "boolean" },
         "fail-on": { type: "string" },
         "no-redact": { type: "boolean" },
         timeout: { type: "string" },
@@ -179,6 +185,7 @@ async function main(argv: string[]): Promise<number> {
         timeoutMs,
         settleMs,
         allowedDomains,
+        probeTools: Boolean(values["probe-tools"]),
       });
 
       if (values.json) {
@@ -282,8 +289,26 @@ async function main(argv: string[]): Promise<number> {
         : { target, redact: !values["no-redact"] },
     );
 
-    if (values.json) {
-      process.stdout.write(renderJson(report) + "\n");
+    if (values.html) {
+      const html = renderHtmlReport(report);
+      if (values.out) {
+        const outPath = resolve(values.out);
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, html, "utf8");
+        process.stdout.write(`Wrote HTML report: ${outPath}\n`);
+      } else {
+        process.stdout.write(html + "\n");
+      }
+    } else if (values.json) {
+      const json = renderJson(report);
+      if (values.out) {
+        const outPath = resolve(values.out);
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, json + "\n", "utf8");
+        process.stdout.write(`Wrote JSON report: ${outPath}\n`);
+      } else {
+        process.stdout.write(json + "\n");
+      }
     } else {
       if (demoHome) {
         process.stdout.write("DEMO MODE: scanning a synthetic poisoned environment. Nothing on your machine was read.\n\n");

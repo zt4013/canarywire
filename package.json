@@ -1,11 +1,11 @@
 {
   "name": "canarywire",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Little Snitch for AI agents: audit MCP servers, skills and rule files for hidden Unicode payloads, prompt injection, leaked secrets and risky configs. 100% local.",
   "author": "Zerui Yang",
   "repository": {
     "type": "git",
-    "url": "https://github.com/zt4013/canarywire.git"
+    "url": "git+https://github.com/zt4013/canarywire.git"
   },
   "homepage": "https://github.com/zt4013/canarywire#readme",
   "bugs": {

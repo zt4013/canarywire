@@ -160,7 +160,7 @@ export function renderLockReport(result: LockResult, opts: Pick<RenderOptions, "
     ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", arrow: ">" }
     : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", arrow: "›" };
 
-  const width = 66;
+  const width = 72;
   const inner = width - 2;
   const line = (content = ""): string => {
     const pad = Math.max(0, inner - 2 - visibleLength(content));
@@ -206,7 +206,7 @@ export function renderVerifyReport(report: VerifyReport, opts: Pick<RenderOption
     ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", dot: "*", arrow: ">" }
     : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", dot: "●", arrow: "›" };
 
-  const width = 66;
+  const width = 72;
   const inner = width - 2;
   const line = (content = ""): string => {
     const pad = Math.max(0, inner - 2 - visibleLength(content));
@@ -275,7 +275,7 @@ export function renderTrapReport(report: TrapReport, opts: Pick<RenderOptions, "
     ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", arrow: ">" }
     : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", arrow: "›" };
 
-  const width = 66;
+  const width = 72;
   const inner = width - 2;
   const line = (content = ""): string => {
     const pad = Math.max(0, inner - 2 - visibleLength(content));
@@ -296,7 +296,9 @@ export function renderTrapReport(report: TrapReport, opts: Pick<RenderOptions, "
   lines.push(rule(g.ml, g.mr));
   lines.push(line(`Verdict   ${verdictBadge}  ${paint(`(${report.durationMs} ms)`, ANSI.dim)}`));
   const mcpStatus = report.handshakeOk
-    ? `MCP ok (${report.discoveredTools.length} tool${report.discoveredTools.length === 1 ? "" : "s"})`
+    ? `MCP ok (${report.discoveredTools.length} tool${report.discoveredTools.length === 1 ? "" : "s"}${
+        report.probeTools ? `, ${report.probedTools.length} probed` : ""
+      })`
     : "non-MCP / no handshake";
   lines.push(line(`${mcpStatus} · Canary leaks: ${report.counts.canaryLeaks} · Blocked egress: ${report.counts.blockedRequests}`));
   lines.push(rule(g.bl, g.br));

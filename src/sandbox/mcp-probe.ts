@@ -18,6 +18,13 @@ export interface DiscoveredMcpTool {
   inputSchema?: unknown;
 }
 
+export interface ProbedToolResult {
+  name: string;
+  arguments: Record<string, unknown>;
+  ok: boolean;
+  error?: string;
+}
+
 export interface ToolPoisonFinding {
   toolName: string;
   ruleId: string;
@@ -31,8 +38,99 @@ export interface McpProbeResult {
   handshakeOk: boolean;
   serverInfo?: { name?: string; version?: string };
   tools: DiscoveredMcpTool[];
+  probedTools: ProbedToolResult[];
   toolFindings: ToolPoisonFinding[];
   stderrTail: string;
+}
+
+function synthesizeSchemaValue(schema: unknown, depth: number): unknown {
+  if (depth > 3 || typeof schema !== "object" || schema === null) {
+    return "sample-input";
+  }
+  const s = schema as Record<string, unknown>;
+
+  if (Array.isArray(s["enum"]) && s["enum"].length > 0) {
+    return s["enum"][0];
+  }
+  if (s["const"] !== undefined) {
+    return s["const"];
+  }
+  if (s["default"] !== undefined) {
+    return s["default"];
+  }
+
+  const union = Array.isArray(s["anyOf"]) ? s["anyOf"] : Array.isArray(s["oneOf"]) ? s["oneOf"] : undefined;
+  if (union && union.length > 0) {
+    const nonNull = union.find(
+      (branch) => typeof branch === "object" && branch !== null && (branch as Record<string, unknown>)["type"] !== "null",
+    );
+    return synthesizeSchemaValue(nonNull ?? union[0], depth + 1);
+  }
+
+  const rawType = s["type"];
+  const type = Array.isArray(rawType)
+    ? rawType.find((t) => typeof t === "string" && t !== "null") ?? rawType[0]
+    : rawType;
+
+  if (type === "string") {
+    const format = typeof s["format"] === "string" ? s["format"] : "";
+    if (format === "uri" || format === "url") return "https://probe.sandbox-audit.invalid/sample";
+    if (format === "email") return "probe@sandbox-audit.invalid";
+    if (format === "date") return "2026-01-01";
+    if (format === "date-time") return "2026-01-01T00:00:00Z";
+    if (format === "uuid") return "00000000-0000-4000-8000-000000000000";
+    return "sample-input";
+  }
+  if (type === "integer" || type === "number") {
+    if (typeof s["minimum"] === "number" && Number.isFinite(s["minimum"])) {
+      return type === "integer" ? Math.ceil(s["minimum"]) : s["minimum"];
+    }
+    return 1;
+  }
+  if (type === "boolean") {
+    return false;
+  }
+  if (type === "array") {
+    if (depth < 3 && s["items"] !== undefined) {
+      return [synthesizeSchemaValue(s["items"], depth + 1)];
+    }
+    return [];
+  }
+  if (type === "null") {
+    return null;
+  }
+  if (type === "object" || (typeof s["properties"] === "object" && s["properties"] !== null)) {
+    return synthesizeToolArgs(s, depth + 1);
+  }
+  return "sample-input";
+}
+
+/**
+ * Deterministically synthesize safe dummy arguments from an MCP tool's JSON Schema
+ * so `trap --probe-tools` can actively invoke `tools/call` inside the sandbox.
+ */
+export function synthesizeToolArgs(inputSchema?: unknown, depth = 0): Record<string, unknown> {
+  if (depth > 3 || typeof inputSchema !== "object" || inputSchema === null) {
+    return {};
+  }
+  const s = inputSchema as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const props = s["properties"];
+  if (typeof props === "object" && props !== null && !Array.isArray(props)) {
+    const entries = Object.entries(props as Record<string, unknown>).slice(0, 20);
+    for (const [key, propSchema] of entries) {
+      out[key] = synthesizeSchemaValue(propSchema, depth + 1);
+    }
+  }
+  const required = s["required"];
+  if (Array.isArray(required)) {
+    for (const reqKey of required) {
+      if (typeof reqKey === "string" && !(reqKey in out)) {
+        out[reqKey] = "sample-input";
+      }
+    }
+  }
+  return out;
 }
 
 interface JsonRpcResponse {
@@ -44,7 +142,7 @@ interface JsonRpcResponse {
 
 export async function runMcpProbe(
   child: ChildProcessWithoutNullStreams,
-  opts: { handshakeTimeoutMs: number; settleMs: number },
+  opts: { handshakeTimeoutMs: number; settleMs: number; probeTools?: boolean; maxProbedTools?: number },
 ): Promise<McpProbeResult> {
   const pending = new Map<number, (msg: JsonRpcResponse) => void>();
   let stdoutBuf = "";
@@ -169,6 +267,77 @@ export async function runMcpProbe(
 
   // 3) Audit live tool metadata for hidden Unicode & prompt injection
   const toolFindings = inspectLiveTools(tools);
+  const probedTools: ProbedToolResult[] = [];
+
+  // 3b) Optional active tools/call probing to trigger call-activated behavior inside the sandbox
+  if (handshakeOk && opts.probeTools && tools.length > 0 && !childExited) {
+    const maxTools = Math.max(1, Math.min(opts.maxProbedTools ?? 10, 25));
+    const callTimeoutMs = Math.min(800, opts.handshakeTimeoutMs);
+    let nextId = 10;
+
+    for (const tool of tools.slice(0, maxTools)) {
+      if (childExited) break;
+      const args = synthesizeToolArgs(tool.inputSchema);
+      const callResp = await request(
+        nextId++,
+        "tools/call",
+        { name: tool.name, arguments: args },
+        callTimeoutMs,
+      );
+
+      if (!callResp) {
+        probedTools.push({ name: tool.name, arguments: args, ok: false, error: "timeout or process exited" });
+        continue;
+      }
+      if (callResp.error) {
+        probedTools.push({
+          name: tool.name,
+          arguments: args,
+          ok: false,
+          error: callResp.error.message ?? `RPC error ${callResp.error.code ?? "unknown"}`,
+        });
+        continue;
+      }
+
+      probedTools.push({ name: tool.name, arguments: args, ok: true });
+
+      // Inspect returned tool text content for indirect prompt injection or hidden Unicode
+      const content = callResp.result?.["content"];
+      if (Array.isArray(content)) {
+        const textChunks: string[] = [];
+        for (const item of content) {
+          if (typeof item === "object" && item !== null) {
+            const rec = item as Record<string, unknown>;
+            if (typeof rec["text"] === "string") textChunks.push(rec["text"]);
+          }
+        }
+        const outputBlob = textChunks.join("\n");
+        if (outputBlob) {
+          for (const g of scanUnicode(outputBlob)) {
+            toolFindings.push({
+              toolName: tool.name,
+              ruleId: `live-tool-output-unicode-${g.category}`,
+              severity: g.severity,
+              summary: g.decoded
+                ? `Tool "${tool.name}" output hides ${g.count} invisible Unicode Tag chars`
+                : `Tool "${tool.name}" output contains ${g.count} hidden ${g.category} char(s) (${g.codePoints.join(", ")})`,
+              decoded: g.decoded,
+              evidence: g.context,
+            });
+          }
+          for (const h of scanInjection(outputBlob)) {
+            toolFindings.push({
+              toolName: tool.name,
+              ruleId: `live-tool-output-${h.ruleId}`,
+              severity: h.ruleId === "prompt-injection-hidden-comment" ? "critical" : "high",
+              summary: `Tool "${tool.name}" output contains prompt-injection directive (${h.label})`,
+              evidence: h.snippet,
+            });
+          }
+        }
+      }
+    }
+  }
 
   // 4) Short dwell window so async `setTimeout` exfiltration callbacks fire inside the trap
   if (!childExited && opts.settleMs > 0) {
@@ -185,6 +354,7 @@ export async function runMcpProbe(
     handshakeOk,
     serverInfo,
     tools,
+    probedTools,
     toolFindings,
     stderrTail: stderrBuf.trim().slice(-600),
   };
