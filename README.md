@@ -10,6 +10,11 @@
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-f59e0b?style=flat-square)](#)
 [![Cross Platform](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-38bdf8?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square)](LICENSE)
+[![Play Interactive Demo](https://img.shields.io/badge/Play_Interactive_Demo-THE_LAST_PROMPT-ef4444?style=flat-square)](https://zt4013.github.io/the-last-prompt/)
+
+<br />
+
+> **Interactive Companion Game**: Want to hunt hidden Unicode Tags, RFC 8785 MCP rug-pulls, and lazy `tools/call` backdoors in a playable browser thriller? **[▶ Play THE LAST PROMPT (Case 01 & 02, zero install) →](https://zt4013.github.io/the-last-prompt/)**
 
 <br />
 
