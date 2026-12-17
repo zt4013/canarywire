@@ -11,6 +11,7 @@ import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
 import { createDemoHome, removeDemoHome } from "./demo";
 import { renderHtmlReport } from "./ui/html-report";
+import { renderSarifReport } from "./ui/sarif-report";
 import {
   renderJson,
   renderLockReport,
@@ -33,8 +34,9 @@ SCAN OPTIONS
   [path]                 Scan only this file or directory
   --demo                 Run against a synthetic test environment (touches nothing on your machine)
   --json                 Machine-readable JSON report
+  --sarif                SARIF 2.1.0 JSON for GitHub Code Scanning (stdout, or pass -o <file>)
   --html                 Standalone dark-theme HTML report (stdout, or pass -o <file>)
-  -o, --out <file>       Write --html or --json scan report to a file
+  -o, --out <file>       Write --html, --sarif, or --json scan report to a file
   --all                  Show every finding (default: top 15)
   --fail-on <sev>        Exit with code 2 if a finding of this severity or worse exists
                          (critical | high | medium | low)
@@ -92,6 +94,7 @@ async function main(argv: string[]): Promise<number> {
       options: {
         demo: { type: "boolean" },
         json: { type: "boolean" },
+        sarif: { type: "boolean" },
         html: { type: "boolean" },
         all: { type: "boolean" },
         "probe-tools": { type: "boolean" },
@@ -286,10 +289,20 @@ async function main(argv: string[]): Promise<number> {
     const report = runScan(
       demoHome
         ? { home: demoHome, cwd: demoHome, mode: "demo", redact: true, platform: process.platform, env: {} }
-        : { target, redact: !values["no-redact"] },
+        : { target, redact: values.sarif ? false : !values["no-redact"] },
     );
 
-    if (values.html) {
+    if (values.sarif) {
+      const sarif = renderSarifReport(report, { baseDir: demoHome ?? process.cwd() });
+      if (values.out) {
+        const outPath = resolve(values.out);
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, sarif + "\n", "utf8");
+        process.stdout.write(`Wrote SARIF 2.1.0 report: ${outPath}\n`);
+      } else {
+        process.stdout.write(sarif + "\n");
+      }
+    } else if (values.html) {
       const html = renderHtmlReport(report);
       if (values.out) {
         const outPath = resolve(values.out);

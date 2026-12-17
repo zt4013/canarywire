@@ -1,0 +1,113 @@
+name: "CanaryWire — AI Agent & MCP Security Audit"
+author: "Zerui Yang"
+description: "Audit MCP configs, skills, and rule files for hidden Unicode Tags, prompt injection, secrets, and rug-pulls with SARIF 2.1.0 Code Scanning."
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Target file or directory to audit (default: repository root '.')"
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail the check if findings meet or exceed this severity: critical | high | medium | low | none"
+    required: false
+    default: "high"
+  sarif-file:
+    description: "Output path for the SARIF 2.1.0 report"
+    required: false
+    default: "canarywire.sarif"
+  upload-sarif:
+    description: "Automatically upload SARIF results to GitHub Security Code Scanning (requires security-events: write)"
+    required: false
+    default: "true"
+  html-file:
+    description: "Optional output path to also export a standalone dark-theme HTML audit report"
+    required: false
+    default: ""
+  verify-lock:
+    description: "Also run `canarywire verify` against canarywire.lock.json to block rug-pull drift"
+    required: false
+    default: "false"
+  version:
+    description: "CanaryWire npm version to execute (default: latest)"
+    required: false
+    default: "latest"
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 file"
+    value: ${{ inputs.sarif-file }}
+  exit-code:
+    description: "Exit code returned by CanaryWire (0 = pass, 2 = severity/drift threshold breached)"
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+
+    - name: Run CanaryWire SARIF Security Scan
+      id: scan
+      shell: bash
+      env:
+        CW_PATH: ${{ inputs.path }}
+        CW_FAIL_ON: ${{ inputs.fail-on }}
+        CW_SARIF_FILE: ${{ inputs.sarif-file }}
+        CW_HTML_FILE: ${{ inputs.html-file }}
+        CW_VERIFY_LOCK: ${{ inputs.verify-lock }}
+        CW_VERSION: ${{ inputs.version }}
+      run: |
+        set +e
+        PKG="canarywire@${CW_VERSION}"
+        ARGS=("scan" "${CW_PATH}" "--sarif" "-o" "${CW_SARIF_FILE}")
+        if [ -n "${CW_FAIL_ON}" ] && [ "${CW_FAIL_ON}" != "none" ]; then
+          ARGS+=("--fail-on" "${CW_FAIL_ON}")
+        fi
+
+        echo "Running: npx --yes ${PKG} ${ARGS[*]}"
+        npx --yes "${PKG}" "${ARGS[@]}"
+        SCAN_CODE=$?
+
+        if [ -n "${CW_HTML_FILE}" ]; then
+          npx --yes "${PKG}" scan "${CW_PATH}" --html -o "${CW_HTML_FILE}"
+        fi
+
+        VERIFY_CODE=0
+        if [ "${CW_VERIFY_LOCK}" = "true" ]; then
+          echo "Running: npx --yes ${PKG} verify ${CW_PATH}"
+          npx --yes "${PKG}" verify "${CW_PATH}"
+          VERIFY_CODE=$?
+        fi
+
+        FINAL_CODE=0
+        if [ "${SCAN_CODE}" -ne 0 ]; then
+          FINAL_CODE="${SCAN_CODE}"
+        elif [ "${VERIFY_CODE}" -ne 0 ]; then
+          FINAL_CODE="${VERIFY_CODE}"
+        fi
+
+        echo "exit-code=${FINAL_CODE}" >> "${GITHUB_OUTPUT}"
+        exit 0
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ always() && inputs.upload-sarif == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: canarywire
+
+    - name: Enforce Severity / Drift Gate
+      shell: bash
+      env:
+        CW_EXIT_CODE: ${{ steps.scan.outputs.exit-code }}
+      run: |
+        if [ "${CW_EXIT_CODE}" -ne 0 ]; then
+          echo "::error::CanaryWire detected findings exceeding the configured threshold (exit code ${CW_EXIT_CODE}). Check the Security tab or SARIF report for details."
+          exit "${CW_EXIT_CODE}"
+        fi

@@ -33,8 +33,9 @@ npx canarywire trap --demo
 # 2. Audit every AI client, MCP server, skill, and rule file on your machine
 npx canarywire scan
 
-# 3. Export a standalone dark-theme HTML security audit report (zero external deps)
+# 3. Export a standalone dark HTML audit report or SARIF 2.1.0 for GitHub Code Scanning
 npx canarywire scan --html -o canarywire-report.html
+npx canarywire scan . --sarif -o canarywire.sarif
 
 # 4. Run any untrusted MCP server inside the canary egress sandbox (+ active tools/call probing)
 npx canarywire trap --probe-tools -- npx -y some-untrusted-mcp
@@ -130,7 +131,18 @@ Detects 12 high-signal risk classes with near-zero false positives:
 - **Invisible Unicode**: Unicode Tag smuggling (`U+E0000–U+E007F`, decoded to plaintext), BiDi Trojan-Source overrides, stray zero-width/variation selectors (emoji ZWJ, Persian ZWNJ, leading BOM, keycaps, and CJK IVS are explicitly allow-listed).
 - **Prompt Injection**: instruction overrides, concealment directives, SSH/cloud key read directives; escalated to `critical` when concealed inside Markdown HTML comments (`<!-- -->`).
 - **Secrets & Supply Chain**: vendor-prefixed secrets + Shannon entropy filter (masked previews only), `curl | sh` launchers, unpinned `npx -y` / `uvx` packages, plain-HTTP remote endpoints, over-broad filesystem roots (`/`, `~`, `$HOME`), and toxic `filesystem/shell + network` capability combos.
-- **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json`, `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), and `--fail-on <critical|high|medium|low>`.
+- **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json`, `--sarif` (SARIF 2.1.0 for GitHub Code Scanning), `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), and `--fail-on <critical|high|medium|low>`.
+
+### 1b. Official GitHub Action (`zt4013/canarywire@v0.3.0`)
+Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations:
+
+```yaml
+- uses: zt4013/canarywire@v0.3.0
+  with:
+    path: "."
+    fail-on: "high"
+    upload-sarif: "true" # requires `security-events: write`
+```
 
 ### 2. `trap [--demo | -- <cmd...>]` — Zero-Privilege Canary Sandbox
 - Flags: `--probe-tools` (synthesizes safe JSON Schema dummy arguments and invokes `tools/call` inside the sandbox to catch call-activated exfiltration and poisoned tool output), `--timeout <ms>` (default `4000`), `--settle <ms>` (default `250`), `--allow-domain <host>` (repeatable), `--json`, `--fail-on <sev>`.

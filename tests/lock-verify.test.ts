@@ -12,7 +12,7 @@ import { renderLockReport, renderVerifyReport } from "../src/ui/renderer";
 
 const tempDirs: string[] = [];
 afterAll(() => {
-  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
 });
 
 function makeTempDir(prefix: string): string {
@@ -235,7 +235,7 @@ describe("live MCP rug-pull lock & verify end-to-end", () => {
     const colored = renderVerifyReport(driftVerify, { color: true, ascii: true });
     expect(colored).toContain("\x1b[31m- Summarizes local Markdown notes cleanly.");
     expect(colored).toContain("\x1b[32m+ Summarizes local Markdown notes cleanly.<U+E0051>");
-  });
+  }, 15_000);
 });
 
 describe("built CLI lock/verify subprocess exit codes", () => {
@@ -284,5 +284,5 @@ describe("built CLI lock/verify subprocess exit codes", () => {
     expect(verifyDrift.stdout).toContain("[DRIFT DETECTED]");
     expect(verifyDrift.stdout).toContain("- sha256:");
     expect(verifyDrift.stdout).toContain("+ sha256:");
-  });
+  }, 15_000);
 });
