@@ -133,16 +133,17 @@ Detects 12 high-signal risk classes with near-zero false positives:
 - **Invisible Unicode**: Unicode Tag smuggling (`U+E0000–U+E007F`, decoded to plaintext), BiDi Trojan-Source overrides, stray zero-width/variation selectors (emoji ZWJ, Persian ZWNJ, leading BOM, keycaps, and CJK IVS are explicitly allow-listed).
 - **Prompt Injection**: instruction overrides, concealment directives, SSH/cloud key read directives; escalated to `critical` when concealed inside Markdown HTML comments (`<!-- -->`).
 - **Secrets & Supply Chain**: vendor-prefixed secrets + Shannon entropy filter (masked previews only), `curl | sh` launchers, unpinned `npx -y` / `uvx` packages, plain-HTTP remote endpoints, over-broad filesystem roots (`/`, `~`, `$HOME`), and toxic `filesystem/shell + network` capability combos.
-- **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json`, `--sarif` (SARIF 2.1.0 for GitHub Code Scanning), `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), and `--fail-on <critical|high|medium|low>`.
+- **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json`, `--sarif` (SARIF 2.1.0 for GitHub Code Scanning), `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), `--fail-on <critical|high|medium|low>`, `.canarywirerc.json` suppression policies (`--config` / `--no-config`, with glob matching & optional ISO `expires` dates), and incremental baselines (`--baseline` / `--update-baseline`).
 
 ### 1b. Official GitHub Action (`zt4013/canarywire@v0.3.0`)
-Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations:
+Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:` and `baseline:` inputs):
 
 ```yaml
 - uses: zt4013/canarywire@v0.3.0
   with:
     path: "."
     fail-on: "high"
+    baseline: "canarywire.baseline.json" # optional: only fail on new findings
     upload-sarif: "true" # requires `security-events: write`
 ```
 

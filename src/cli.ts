@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runLock } from "./commands/lock";
-import { packageVersion, runScan } from "./commands/scan";
+import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runTrap } from "./commands/trap";
 import { runVerify } from "./commands/verify";
+import {
+  buildBaseline,
+  DEFAULT_BASELINE_FILENAME,
+  discoverConfigPath,
+  loadConfigFile,
+  writeBaselineFile,
+} from "./core/policy";
 import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
 import { createDemoHome, removeDemoHome } from "./demo";
@@ -40,6 +48,10 @@ SCAN OPTIONS
   --all                  Show every finding (default: top 15)
   --fail-on <sev>        Exit with code 2 if a finding of this severity or worse exists
                          (critical | high | medium | low)
+  -c, --config <file>    Path to .canarywirerc.json suppression policy file
+  --no-config            Ignore auto-discovered .canarywirerc.json
+  -b, --baseline <file>  Suppress historical findings matching a baseline JSON file
+  --update-baseline      Write/update the baseline file from current active findings
   --no-redact            Show full paths instead of ~
 
 TRAP OPTIONS
@@ -99,6 +111,10 @@ async function main(argv: string[]): Promise<number> {
         all: { type: "boolean" },
         "probe-tools": { type: "boolean" },
         "fail-on": { type: "string" },
+        config: { type: "string", short: "c" },
+        "no-config": { type: "boolean" },
+        baseline: { type: "string", short: "b" },
+        "update-baseline": { type: "boolean" },
         "no-redact": { type: "boolean" },
         timeout: { type: "string" },
         settle: { type: "string" },
@@ -286,14 +302,54 @@ async function main(argv: string[]): Promise<number> {
   let demoHome: string | undefined;
   try {
     if (values.demo) demoHome = createDemoHome();
+
+    const cwd = process.cwd();
+    let configFailOn: Severity | undefined;
+    let configBaselinePath: string | undefined;
+    if (!demoHome && !values["no-config"]) {
+      const cfgPath = values.config
+        ? resolve(cwd, values.config)
+        : discoverConfigPath({ target, cwd });
+      if (cfgPath) {
+        const loaded = loadConfigFile(cfgPath);
+        configFailOn = loaded.config.failOn;
+        if (loaded.config.baseline) {
+          configBaselinePath = resolve(dirname(loaded.path), loaded.config.baseline);
+        }
+      }
+    }
+
     const report = runScan(
       demoHome
         ? { home: demoHome, cwd: demoHome, mode: "demo", redact: true, platform: process.platform, env: {} }
-        : { target, redact: values.sarif ? false : !values["no-redact"] },
+        : {
+            target,
+            cwd,
+            redact: values.sarif ? false : !values["no-redact"],
+            configPath: values.config,
+            noConfig: Boolean(values["no-config"]),
+            baselinePath: values.baseline,
+            ignoreBaseline: Boolean(values["update-baseline"]),
+          },
     );
 
+    if (values["update-baseline"]) {
+      const baseDir = resolveScanBaseDir(target, demoHome ?? cwd);
+      const outBaseline = values.baseline
+        ? resolve(cwd, values.baseline)
+        : configBaselinePath ?? resolve(cwd, DEFAULT_BASELINE_FILENAME);
+      const baseline = buildBaseline(report.findings, {
+        version: report.version,
+        baseDir,
+        home: demoHome ?? homedir(),
+      });
+      const writtenPath = writeBaselineFile(outBaseline, baseline);
+      process.stdout.write(`Wrote baseline (${baseline.entries.length} finding(s)): ${writtenPath}\n`);
+      return 0;
+    }
+
     if (values.sarif) {
-      const sarif = renderSarifReport(report, { baseDir: demoHome ?? process.cwd() });
+      const sarif = renderSarifReport(report, { baseDir: demoHome ?? resolveScanBaseDir(target, cwd) });
       if (values.out) {
         const outPath = resolve(values.out);
         mkdirSync(dirname(outPath), { recursive: true });
@@ -329,8 +385,9 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(renderReport(report, { color, ascii, limit: values.all ? 0 : 15 }) + "\n");
     }
 
-    if (failOn) {
-      const threshold = SEVERITY_ORDER[failOn as Severity];
+    const effectiveFailOn = (failOn as Severity | undefined) ?? configFailOn;
+    if (effectiveFailOn) {
+      const threshold = SEVERITY_ORDER[effectiveFailOn];
       if (report.findings.some((f) => SEVERITY_ORDER[f.severity] >= threshold)) return 2;
     }
     return 0;

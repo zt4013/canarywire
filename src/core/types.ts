@@ -26,6 +26,15 @@ export interface Finding {
   column?: number;
   /** Safe-to-print evidence (invisible chars visualised, secrets masked). */
   evidence?: string;
+  /** Deterministic line-independent fingerprint for baselines & suppressions. */
+  fingerprint?: string;
+}
+
+export interface SuppressedFinding {
+  finding: Finding;
+  fingerprint: string;
+  via: "config" | "baseline";
+  reason?: string;
 }
 
 /** One MCP server entry discovered in a client config. */
@@ -74,4 +83,8 @@ export interface ScanReport {
   score: number;
   grade: string;
   errors: { path: string; message: string }[];
+  suppressedCount?: number;
+  suppressed?: SuppressedFinding[];
+  configPath?: string;
+  baselinePath?: string;
 }

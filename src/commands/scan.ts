@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Finding, ScanReport, Severity, TextFileEntry } from "../core/types";
 import { SEVERITY_ORDER } from "../core/types";
@@ -9,6 +9,13 @@ import { scanInjection } from "../core/injection";
 import { scanSecretsInText } from "../core/secrets";
 import { computeScore, countBySeverity } from "../core/scoring";
 import { inspectClientCombos, inspectServer } from "../core/server-rules";
+import {
+  applyPolicyAndBaseline,
+  discoverConfigPath,
+  loadBaselineFile,
+  loadConfigFile,
+} from "../core/policy";
+import type { CanaryWireBaseline, LoadedConfig } from "../core/policy";
 import { discoverMachine, discoverTarget, readTextFile } from "../adapters/discover";
 import type { DiscoverContext } from "../adapters/discover";
 
@@ -22,6 +29,27 @@ export interface ScanOptions {
   /** Replace the home directory with `~` in every reported path (default true). */
   redact?: boolean;
   mode?: ScanReport["mode"];
+  /** Explicit path to `.canarywirerc.json` policy file. */
+  configPath?: string;
+  /** Disable auto-discovery of `.canarywirerc.json`. */
+  noConfig?: boolean;
+  /** Explicit path to `canarywire.baseline.json` file. */
+  baselinePath?: string;
+  /** Skip loading any baseline (used when regenerating a baseline). */
+  ignoreBaseline?: boolean;
+  /** Override current timestamp (for testing expiring waivers). */
+  now?: Date;
+}
+
+export function resolveScanBaseDir(target: string | undefined, cwd: string): string {
+  if (!target) return resolve(cwd);
+  const absTarget = resolve(cwd, target);
+  try {
+    const st = statSync(absTarget);
+    return st.isDirectory() ? absTarget : dirname(absTarget);
+  } catch {
+    return resolve(cwd);
+  }
 }
 
 /** Walk up from this module until we find our own package.json. */
@@ -151,6 +179,42 @@ export function runScan(options: ScanOptions = {}): ScanReport {
       (a.line ?? 0) - (b.line ?? 0),
   );
 
+  // Load `.canarywirerc.json` policy and optional baseline (skipped in synthetic demo mode)
+  let loadedConfig: LoadedConfig | undefined;
+  if (mode !== "demo" && !options.noConfig) {
+    const cfgPath = options.configPath
+      ? resolve(ctx.cwd, options.configPath)
+      : discoverConfigPath({ target: options.target, cwd: ctx.cwd });
+    if (cfgPath) {
+      loadedConfig = loadConfigFile(cfgPath);
+    }
+  }
+
+  let loadedBaseline: CanaryWireBaseline | undefined;
+  let resolvedBaselinePath: string | undefined;
+  if (mode !== "demo" && !options.ignoreBaseline) {
+    if (options.baselinePath) {
+      resolvedBaselinePath = resolve(ctx.cwd, options.baselinePath);
+      loadedBaseline = loadBaselineFile(resolvedBaselinePath);
+    } else if (loadedConfig?.config.baseline) {
+      resolvedBaselinePath = resolve(dirname(loadedConfig.path), loadedConfig.config.baseline);
+      loadedBaseline = loadBaselineFile(resolvedBaselinePath);
+    }
+  }
+
+  const baseDir = resolveScanBaseDir(options.target, ctx.cwd);
+  const policyResult = applyPolicyAndBaseline(findings, {
+    config: loadedConfig?.config,
+    baseline: loadedBaseline,
+    baseDir,
+    home,
+    platform: ctx.platform,
+    now: options.now,
+  });
+
+  const activeFindings = policyResult.active;
+  const suppressedFindings = policyResult.suppressed;
+
   const clientNames = new Set<string>([
     ...discovery.servers.map((s) => s.client),
     ...discovery.files.map((f) => f.client),
@@ -162,8 +226,8 @@ export function runScan(options: ScanOptions = {}): ScanReport {
     files: discovery.files.filter((f) => f.client === name).length,
   }));
 
-  const { score, grade } = computeScore(findings);
-  const severityCounts: Record<Severity, number> = countBySeverity(findings);
+  const { score, grade } = computeScore(activeFindings);
+  const severityCounts: Record<Severity, number> = countBySeverity(activeFindings);
 
   return {
     tool: "canarywire",
@@ -173,10 +237,15 @@ export function runScan(options: ScanOptions = {}): ScanReport {
     mode,
     clients,
     counts: { servers: discovery.servers.length, files: discovery.files.length, configs: discovery.configs.length },
-    findings,
+    findings: activeFindings,
     severityCounts,
     score,
     grade,
     errors: discovery.errors.map((e) => ({ path: display(e.path), message: e.message })),
+    ...(suppressedFindings.length > 0
+      ? { suppressedCount: suppressedFindings.length, suppressed: suppressedFindings }
+      : {}),
+    ...(loadedConfig ? { configPath: display(loadedConfig.path) } : {}),
+    ...(resolvedBaselinePath ? { baselinePath: display(resolvedBaselinePath) } : {}),
   };
 }

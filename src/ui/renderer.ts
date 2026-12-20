@@ -129,6 +129,22 @@ export function renderReport(report: ScanReport, opts: RenderOptions): string {
     }
   }
 
+  if (report.suppressedCount && report.suppressedCount > 0) {
+    lines.push("");
+    const sources = [
+      report.configPath ? `config: ${sanitizeForTerminal(report.configPath)}` : "",
+      report.baselinePath ? `baseline: ${sanitizeForTerminal(report.baselinePath)}` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    lines.push(
+      paint(
+        `Suppressed: ${report.suppressedCount} finding(s)${sources ? ` (${sources})` : ""}.`,
+        ANSI.dim,
+      ),
+    );
+  }
+
   if (report.errors.length > 0) {
     lines.push("");
     for (const e of report.errors.slice(0, 5)) lines.push(paint(`! skipped ${sanitizeForTerminal(e.path)}: ${e.message}`, ANSI.dim));

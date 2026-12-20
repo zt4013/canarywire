@@ -27,6 +27,14 @@ inputs:
     description: "Optional output path to also export a standalone dark-theme HTML audit report"
     required: false
     default: ""
+  config:
+    description: "Optional path to a .canarywirerc.json suppression policy file"
+    required: false
+    default: ""
+  baseline:
+    description: "Optional path to a canarywire.baseline.json file to suppress historical findings"
+    required: false
+    default: ""
   verify-lock:
     description: "Also run `canarywire verify` against canarywire.lock.json to block rug-pull drift"
     required: false
@@ -60,12 +68,22 @@ runs:
         CW_FAIL_ON: ${{ inputs.fail-on }}
         CW_SARIF_FILE: ${{ inputs.sarif-file }}
         CW_HTML_FILE: ${{ inputs.html-file }}
+        CW_CONFIG: ${{ inputs.config }}
+        CW_BASELINE: ${{ inputs.baseline }}
         CW_VERIFY_LOCK: ${{ inputs.verify-lock }}
         CW_VERSION: ${{ inputs.version }}
       run: |
         set +e
         PKG="canarywire@${CW_VERSION}"
-        ARGS=("scan" "${CW_PATH}" "--sarif" "-o" "${CW_SARIF_FILE}")
+        COMMON_ARGS=()
+        if [ -n "${CW_CONFIG}" ]; then
+          COMMON_ARGS+=("--config" "${CW_CONFIG}")
+        fi
+        if [ -n "${CW_BASELINE}" ]; then
+          COMMON_ARGS+=("--baseline" "${CW_BASELINE}")
+        fi
+
+        ARGS=("scan" "${CW_PATH}" "--sarif" "-o" "${CW_SARIF_FILE}" "${COMMON_ARGS[@]}")
         if [ -n "${CW_FAIL_ON}" ] && [ "${CW_FAIL_ON}" != "none" ]; then
           ARGS+=("--fail-on" "${CW_FAIL_ON}")
         fi
@@ -75,7 +93,7 @@ runs:
         SCAN_CODE=$?
 
         if [ -n "${CW_HTML_FILE}" ]; then
-          npx --yes "${PKG}" scan "${CW_PATH}" --html -o "${CW_HTML_FILE}"
+          npx --yes "${PKG}" scan "${CW_PATH}" --html -o "${CW_HTML_FILE}" "${COMMON_ARGS[@]}"
         fi
 
         VERIFY_CODE=0
