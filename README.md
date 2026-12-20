@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/banner.webp" alt="CanaryWire — Little Snitch for AI Agents" width="100%" />
+
 # CanaryWire
 
 **Little Snitch for AI Agents & MCP Servers**
@@ -193,4 +195,4 @@ CanaryWire is a **defensive security auditing utility**. Only inspect configurat
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — Built by **AlexZTNS** ([@Alexriyp on X](https://x.com/Alexriyp))
