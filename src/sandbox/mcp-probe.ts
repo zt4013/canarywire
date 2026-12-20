@@ -224,7 +224,7 @@ export async function runMcpProbe(
     {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "canarywire-trap", version: "0.3.0" },
+      clientInfo: { name: "canarywire-trap", version: "0.4.0" },
     },
     opts.handshakeTimeoutMs,
   );
