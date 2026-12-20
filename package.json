@@ -13,7 +13,7 @@
   },
   "type": "module",
   "bin": {
-    "canarywire": "./dist/cli.js"
+    "canarywire": "dist/cli.js"
   },
   "files": [
     "dist",
