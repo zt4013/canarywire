@@ -17,6 +17,8 @@ import type {
   LockedToolSnapshot,
 } from "../core/lockfile";
 import type { Severity } from "../core/types";
+import type { DiscoveredMcpTool } from "../sandbox/mcp-probe";
+import { probeRemoteMcpServer } from "../sandbox/remote-mcp-probe";
 import { makeDisplay, packageVersion } from "./scan";
 import { runTrap } from "./trap";
 
@@ -61,6 +63,23 @@ const cmpCodeUnits = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 :
 
 function normalizeDisplayPath(p: string): string {
   return p.replace(/\\/g, "/");
+}
+
+function attachLockedTools(entry: LockedServerEntry, tools: DiscoveredMcpTool[]): number {
+  const sortedTools = [...tools].sort((a, b) => cmpCodeUnits(a.name, b.name));
+  const toolMap: Record<string, LockedToolSnapshot> = {};
+  for (const t of sortedTools) {
+    toolMap[t.name] = buildToolSnapshot(t);
+  }
+  entry.tools = toolMap;
+  entry.liveToolsHash = canonicalHash(
+    sortedTools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema ?? null,
+    })),
+  );
+  return sortedTools.length;
 }
 
 export async function runLock(options: LockOptions = {}): Promise<LockResult> {
@@ -117,21 +136,9 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
 
         entry.liveProbed = trap.handshakeOk;
         if (trap.handshakeOk) {
+          entry.probeTransport = "stdio";
           liveProbedServers++;
-          const sortedTools = [...trap.tools].sort((a, b) => cmpCodeUnits(a.name, b.name));
-          const toolMap: Record<string, LockedToolSnapshot> = {};
-          for (const t of sortedTools) {
-            toolMap[t.name] = buildToolSnapshot(t);
-            totalTools++;
-          }
-          entry.tools = toolMap;
-          entry.liveToolsHash = canonicalHash(
-            sortedTools.map((t) => ({
-              name: t.name,
-              description: t.description,
-              inputSchema: t.inputSchema ?? null,
-            })),
-          );
+          totalTools += attachLockedTools(entry, trap.tools);
         } else {
           warnings.push({
             severity: "medium",
@@ -154,6 +161,51 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
           severity: "high",
           subject: key,
           message: `Live sandbox probe failed: ${(e as Error).message}`,
+        });
+      }
+    } else if (live && server.url) {
+      try {
+        const remote = await probeRemoteMcpServer({
+          url: server.url,
+          headers: server.headers,
+          timeoutMs: options.timeoutMs ?? 3500,
+          clientVersion: packageVersion(),
+        });
+
+        entry.liveProbed = remote.handshakeOk;
+        if (remote.handshakeOk) {
+          if (remote.transport === "streamable-http" || remote.transport === "sse") {
+            entry.probeTransport = remote.transport;
+          }
+          liveProbedServers++;
+          totalTools += attachLockedTools(entry, remote.tools);
+        } else {
+          warnings.push({
+            severity: "medium",
+            subject: key,
+            message: remote.error
+              ? `Remote MCP live handshake failed (${remote.error}); locked static URL config only.`
+              : "Remote MCP live handshake did not complete; locked static URL config only.",
+          });
+        }
+
+        for (const f of remote.toolFindings) {
+          if (f.severity === "critical" || f.severity === "high") {
+            const detail = f.decoded
+              ? `Decoded hidden text: "${f.decoded}"`
+              : f.evidence ?? `Rule ${f.ruleId}`;
+            warnings.push({
+              severity: f.severity,
+              subject: key,
+              message: `${f.summary} — ${detail}`,
+            });
+          }
+        }
+      } catch (e) {
+        warnings.push({
+          severity: "high",
+          subject: key,
+          message: `Remote MCP live probe failed: ${(e as Error).message}`,
         });
       }
     }

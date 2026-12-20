@@ -151,7 +151,7 @@ Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically sc
 - Built-in QA fixture (`fixtures/demo-malicious-mcp.mjs`) refuses to run unless `CANARYWIRE_FAKE_HOME` is present and only addresses RFC 2606 `.invalid` domains.
 
 ### 3. `lock [path]` & `verify [path]` — RFC 8785 Rug-Pull Fingerprints
-- `canarywire lock --live` generates `canarywire.lock.json` (`schemaVersion: 1`) with deterministic RFC 8785 (JCS) SHA-256 digests of every tool's `name + description + inputSchema` and every skill/rule file.
+- `canarywire lock --live` generates `canarywire.lock.json` (`schemaVersion: 1`) with deterministic RFC 8785 (JCS) SHA-256 digests of every tool's `name + description + inputSchema` (across both local `stdio` and remote Streamable HTTP / SSE MCP servers) and every skill/rule file.
 - **Zero plaintext secrets in lockfile**: `env` and `headers` are hashed locally; raw values are never written to `canarywire.lock.json`.
 - `canarywire verify` returns exit code **`0`** on zero drift and **`2`** on any rug-pull, added tool, config tamper, or file mutation — ready for Git `pre-commit` hooks and CI pipelines.
 

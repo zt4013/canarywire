@@ -19,6 +19,7 @@ export interface LockedServerEntry {
   commandSummary: string;
   allowedEgressDomains: string[];
   liveProbed: boolean;
+  probeTransport?: "stdio" | "streamable-http" | "sse";
   liveToolsHash?: string;
   tools?: Record<string, LockedToolSnapshot>;
 }

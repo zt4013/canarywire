@@ -52,7 +52,7 @@ TRAP OPTIONS
 
 LOCK / VERIFY OPTIONS
   [path]                 Lock/verify a specific skill or project directory
-  --live / --no-live     Probe stdio MCP servers in sandbox to lock/verify tools/list (RFC 8785)
+  --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock/verify tools/list (RFC 8785)
   -o, --out <file>       Output lockfile path for \`lock\` (default: ./canarywire.lock.json)
   -f, --lockfile <file>  Lockfile path for \`verify\` (default: ./canarywire.lock.json)
   --timeout <ms>         Live probe handshake timeout in ms (default: 3500)

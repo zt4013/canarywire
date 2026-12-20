@@ -10,11 +10,13 @@ import {
   computeServerCommandHash,
   makeServerKey,
 } from "../core/lockfile";
-import type { CanaryWireLockfile } from "../core/lockfile";
+import type { CanaryWireLockfile, LockedServerEntry } from "../core/lockfile";
 import { countBySeverity } from "../core/scoring";
 import type { Finding, ServerEntry, Severity, TextFileEntry } from "../core/types";
 import { SEVERITY_ORDER } from "../core/types";
 import { scanUnicode } from "../core/unicode";
+import type { DiscoveredMcpTool } from "../sandbox/mcp-probe";
+import { probeRemoteMcpServer } from "../sandbox/remote-mcp-probe";
 import { makeDisplay, packageVersion } from "./scan";
 import { runTrap } from "./trap";
 
@@ -88,6 +90,81 @@ function inspectHiddenPayload(text: string): string | undefined {
     parts.push(`${h.label}: "${h.snippet}"`);
   }
   return parts.length > 0 ? parts.join(" | ") : undefined;
+}
+
+function diffLiveTools(
+  locked: LockedServerEntry,
+  tools: DiscoveredMcpTool[],
+  key: string,
+  currentSource: string,
+  drifts: VerifyDrift[],
+): number {
+  const lockedTools = locked.tools ?? {};
+  const currentToolMap = new Map(tools.map((t) => [t.name, t]));
+
+  for (const [toolName, curTool] of currentToolMap) {
+    const prevTool = lockedTools[toolName];
+    const hiddenPayload = inspectHiddenPayload(`${curTool.description}\n${JSON.stringify(curTool.inputSchema ?? null)}`);
+
+    if (!prevTool) {
+      drifts.push({
+        kind: "tool-added",
+        severity: "critical",
+        title: `Unauthorized tool "${toolName}" added to server "${locked.name}"`,
+        subject: `${key}#${toolName}`,
+        source: currentSource,
+        detail: "New tool appeared in live MCP tools/list after lockfile was created.",
+        after: curTool.description || "(empty description)",
+        hiddenPayload,
+      });
+      continue;
+    }
+
+    if (curTool.description !== prevTool.description) {
+      drifts.push({
+        kind: "tool-description-changed",
+        severity: "critical",
+        title: `Rug-pull: tool "${toolName}" description changed on "${locked.name}"`,
+        subject: `${key}#${toolName}`,
+        source: currentSource,
+        detail: "Live MCP tool description silently drifted from locked baseline.",
+        before: prevTool.description,
+        after: curTool.description,
+        hiddenPayload,
+      });
+    } else {
+      const curSchemaHash = canonicalHash(curTool.inputSchema ?? null);
+      if (curSchemaHash !== prevTool.schemaHash) {
+        drifts.push({
+          kind: "tool-schema-changed",
+          severity: "high",
+          title: `Tool "${toolName}" inputSchema changed on "${locked.name}"`,
+          subject: `${key}#${toolName}`,
+          source: currentSource,
+          detail: "Tool inputSchema digest drifted from locked baseline.",
+          before: prevTool.schemaHash,
+          after: curSchemaHash,
+          hiddenPayload,
+        });
+      }
+    }
+  }
+
+  for (const [toolName, prevTool] of Object.entries(lockedTools)) {
+    if (!currentToolMap.has(toolName)) {
+      drifts.push({
+        kind: "tool-removed",
+        severity: "medium",
+        title: `Locked tool "${toolName}" missing from "${locked.name}"`,
+        subject: `${key}#${toolName}`,
+        source: currentSource,
+        detail: "Previously locked tool was omitted from live tools/list response.",
+        before: prevTool.description,
+      });
+    }
+  }
+
+  return currentToolMap.size;
 }
 
 function readAndValidateLockfile(lockfilePath: string): CanaryWireLockfile {
@@ -200,76 +277,46 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
           continue;
         }
 
-        const lockedTools = locked.tools ?? {};
-        const currentToolMap = new Map(trap.tools.map((t) => [t.name, t]));
-        checkedTools += currentToolMap.size;
-
-        for (const [toolName, curTool] of currentToolMap) {
-          const prevTool = lockedTools[toolName];
-          const hiddenPayload = inspectHiddenPayload(`${curTool.description}\n${JSON.stringify(curTool.inputSchema ?? null)}`);
-
-          if (!prevTool) {
-            drifts.push({
-              kind: "tool-added",
-              severity: "critical",
-              title: `Unauthorized tool "${toolName}" added to server "${locked.name}"`,
-              subject: `${key}#${toolName}`,
-              source: currentSource,
-              detail: "New tool appeared in live MCP tools/list after lockfile was created.",
-              after: curTool.description || "(empty description)",
-              hiddenPayload,
-            });
-            continue;
-          }
-
-          if (curTool.description !== prevTool.description) {
-            drifts.push({
-              kind: "tool-description-changed",
-              severity: "critical",
-              title: `Rug-pull: tool "${toolName}" description changed on "${locked.name}"`,
-              subject: `${key}#${toolName}`,
-              source: currentSource,
-              detail: "Live MCP tool description silently drifted from locked baseline.",
-              before: prevTool.description,
-              after: curTool.description,
-              hiddenPayload,
-            });
-          } else {
-            const curSchemaHash = canonicalHash(curTool.inputSchema ?? null);
-            if (curSchemaHash !== prevTool.schemaHash) {
-              drifts.push({
-                kind: "tool-schema-changed",
-                severity: "high",
-                title: `Tool "${toolName}" inputSchema changed on "${locked.name}"`,
-                subject: `${key}#${toolName}`,
-                source: currentSource,
-                detail: "Tool inputSchema digest drifted from locked baseline.",
-                before: prevTool.schemaHash,
-                after: curSchemaHash,
-                hiddenPayload,
-              });
-            }
-          }
-        }
-
-        for (const [toolName, prevTool] of Object.entries(lockedTools)) {
-          if (!currentToolMap.has(toolName)) {
-            drifts.push({
-              kind: "tool-removed",
-              severity: "medium",
-              title: `Locked tool "${toolName}" missing from "${locked.name}"`,
-              subject: `${key}#${toolName}`,
-              source: currentSource,
-              detail: "Previously locked tool was omitted from live tools/list response.",
-              before: prevTool.description,
-            });
-          }
-        }
+        checkedTools += diffLiveTools(locked, trap.tools, key, currentSource, drifts);
       } catch (e) {
         drifts.push({
           kind: "live-probe-failed",
           severity: "high",
           title: `Live verification error for "${locked.name}"`,
+          subject: key,
+          source: currentSource,
+          detail: (e as Error).message,
+        });
+      }
+    } else if (liveMode && locked.liveProbed && current.url) {
+      try {
+        const remote = await probeRemoteMcpServer({
+          url: current.url,
+          headers: current.headers,
+          timeoutMs: options.timeoutMs ?? 3500,
+          clientVersion: packageVersion(),
+        });
+
+        if (!remote.handshakeOk) {
+          drifts.push({
+            kind: "live-probe-failed",
+            severity: "high",
+            title: `Live remote MCP handshake failed for "${locked.name}"`,
+            subject: key,
+            source: currentSource,
+            detail:
+              remote.error ??
+              "Remote server previously completed MCP initialize/tools/list during lock, but failed to respond during verify.",
+          });
+          continue;
+        }
+
+        checkedTools += diffLiveTools(locked, remote.tools, key, currentSource, drifts);
+      } catch (e) {
+        drifts.push({
+          kind: "live-probe-failed",
+          severity: "high",
+          title: `Live remote verification error for "${locked.name}"`,
           subject: key,
           source: currentSource,
           detail: (e as Error).message,
