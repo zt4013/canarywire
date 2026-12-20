@@ -145,7 +145,7 @@ export function inspectServer(server: ServerEntry, ctx: InspectContext): Finding
         "remote-endpoint",
         "low",
         `Server "${server.name}" is a remote endpoint (${host ?? "unknown host"})`,
-        "A remote server can change its tool descriptions at any time (rug-pull). Pin its tool schema hashes with `canarywire lock` (coming in v0.1 week 3).",
+        "A remote server can change its tool descriptions at any time (rug-pull). Pin its tool schema hashes with `canarywire lock`.",
         server.url,
       );
     }

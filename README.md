@@ -159,9 +159,9 @@ Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically sc
 
 ## Honest Threat-Model Boundary
 
-CanaryWire v0.1 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
+CanaryWire v0.3.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
 - **Covered**: Node.js MCP servers & scripts, Python MCP servers & scripts, and any Go/Rust/curl/shell binary that honors standard `HTTP_PROXY` / `HTTPS_PROXY` / `SSL_CERT_FILE` environment variables (~95% of the current MCP ecosystem).
-- **Not covered in v0.1**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for v0.2.
+- **Not covered in v0.3.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
 
 ---
 
