@@ -1,6 +1,7 @@
 import React from "react";
 import { Composition } from "remotion";
 import { CanaryWireFilm } from "./CanaryWireFilm";
+import { CanaryWireV040Promo } from "./CanaryWireV040Promo";
 
 export const RemotionRoot: React.FC = () => {
   return (
@@ -20,6 +21,14 @@ export const RemotionRoot: React.FC = () => {
         fps={30}
         width={1080}
         height={1920}
+      />
+      <Composition
+        id="CanaryWireV040Promo1080p"
+        component={CanaryWireV040Promo}
+        durationInFrames={420}
+        fps={30}
+        width={1920}
+        height={1080}
       />
     </>
   );
