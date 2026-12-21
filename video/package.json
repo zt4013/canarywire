@@ -10,6 +10,7 @@
     "render": "remotion render src/index.ts CanaryWireLaunch1080p out/canarywire_launch_75s_1080p.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p",
     "render:shorts": "remotion render src/index.ts CanaryWireShorts out/canarywire_launch_75s_shorts.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p",
     "render:v040": "remotion render src/index.ts CanaryWireV040Promo1080p out/canarywire_v040_promo_1080p.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p",
+    "render:rugpull": "remotion render src/index.ts McpRugpullMutation10s out/mcp_rugpull_mutation_10s_1080p.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
