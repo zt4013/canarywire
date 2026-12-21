@@ -29,8 +29,8 @@
 ## Try it in 10 seconds (zero install)
 
 ```bash
-# 1. Watch CanaryWire catch a synthetic poisoned MCP server red-handed (<1s, 100% offline)
-npx canarywire trap --demo
+# 1. Watch CanaryWire catch a synthetic poisoned MCP server red-handed (<1.5s, 100% offline)
+npx canarywire trap --demo --probe-tools
 
 # 2. Audit every AI client, MCP server, skill, and rule file on your machine
 npx canarywire scan
@@ -61,7 +61,7 @@ Most MCP security scanners only run static regex/AST checks. Real-world agent co
 | **Ephemeral X.509 v3 CA + Local MITM Kill-Switch** | No | **Yes** (pure `node:crypto` ECDSA P-256, zero sudo, `451` outbound block) |
 | **Multi-encoding Exfiltration Detection** | No | **Yes** (plaintext, **all 3 Base64 byte offsets**, RFC 1035 DNS hex, URL-encoded) |
 | **RFC 8785 Live `tools/list` Rug-Pull Diff** | No | **Yes** (colored `- / +` Diff + exit code `2` for pre-commit & CI) |
-| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, ~132 KB) |
+| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, ~196 KB) |
 
 ---
 
