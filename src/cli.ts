@@ -18,8 +18,8 @@ import {
 import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
 import { createDemoHome, removeDemoHome } from "./demo";
-import { renderHtmlReport } from "./ui/html-report";
-import { renderSarifReport } from "./ui/sarif-report";
+import { renderHtmlReport, renderTrapHtmlReport, renderVerifyHtmlReport } from "./ui/html-report";
+import { renderSarifReport, renderTrapSarifReport, renderVerifySarifReport } from "./ui/sarif-report";
 import {
   renderJson,
   renderLockReport,
@@ -60,17 +60,23 @@ TRAP OPTIONS
   --timeout <ms>         Handshake timeout in ms (default: 4000)
   --settle <ms>          Post-handshake observation window in ms (default: 250)
   --allow-domain <host>  Allowlisted outbound domain (repeatable or comma-separated)
+  --json                 Machine-readable JSON report
+  --sarif                SARIF 2.1.0 JSON for GitHub Code Scanning (stdout, or pass -o <file>)
+  --html                 Standalone dark-theme HTML forensic report (stdout, or pass -o <file>)
+  -o, --out <file>       Write --html, --sarif, or --json trap report to a file
   --fail-on <sev>        Exit with code 2 if any timeline item meets/exceeds severity
 
 LOCK / VERIFY OPTIONS
   [path]                 Lock/verify a specific skill or project directory
   --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock/verify tools/list (RFC 8785)
-  -o, --out <file>       Output lockfile path for \`lock\` (default: ./canarywire.lock.json)
+  -o, --out <file>       Output lockfile path for \`lock\`, or report file for \`verify\` (--html/--sarif/--json)
   -f, --lockfile <file>  Lockfile path for \`verify\` (default: ./canarywire.lock.json)
   --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
   --settle <ms>          Live probe settle window in ms (default: 120)
   --allow-domain <host>  Allowlisted outbound domain stored in lockfile
   --json                 Machine-readable JSON output
+  --sarif                SARIF 2.1.0 JSON for \`verify\` (stdout, or pass -o <file>)
+  --html                 Standalone dark-theme HTML report for \`verify\` (stdout, or pass -o <file>)
   --no-redact            Store/compare unredacted paths
 
 COMMON OPTIONS
@@ -82,6 +88,18 @@ COMMON OPTIONS
 100% local. No telemetry. Zero outbound packets in default trap mode.`;
 
 const FAIL_LEVELS = new Set(["critical", "high", "medium", "low"]);
+
+function writeOrPrint(content: string, outFile: string | undefined, label: string, ensureTrailingNewline = true): void {
+  const payload = ensureTrailingNewline && !content.endsWith("\n") ? content + "\n" : content;
+  if (outFile) {
+    const outPath = resolve(outFile);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, payload, "utf8");
+    process.stdout.write(`Wrote ${label}: ${outPath}\n`);
+  } else {
+    process.stdout.write(payload);
+  }
+}
 
 function resolveDemoFixture(): string {
   let dir = dirname(fileURLToPath(import.meta.url));
@@ -207,8 +225,12 @@ async function main(argv: string[]): Promise<number> {
         probeTools: Boolean(values["probe-tools"]),
       });
 
-      if (values.json) {
-        process.stdout.write(renderJson(report) + "\n");
+      if (values.sarif) {
+        writeOrPrint(renderTrapSarifReport(report, { baseDir: process.cwd() }), values.out, "SARIF 2.1.0 trap report");
+      } else if (values.html) {
+        writeOrPrint(renderTrapHtmlReport(report), values.out, "HTML trap report", false);
+      } else if (values.json) {
+        writeOrPrint(renderJson(report), values.out, "JSON trap report");
       } else {
         if (mode === "demo") {
           process.stdout.write("DEMO MODE: running synthetic QA fixture inside an isolated canary sandbox.\n\n");
@@ -274,17 +296,22 @@ async function main(argv: string[]): Promise<number> {
     }
     const live = values["no-live"] ? false : values.live ? true : undefined;
     try {
+      const isReportFile = Boolean(values.sarif || values.html || values.json);
       const report = await runVerify({
         target,
-        lockfilePath: values.lockfile ?? values.out,
+        lockfilePath: values.lockfile ?? (isReportFile ? undefined : values.out),
         live,
         timeoutMs,
         settleMs,
-        redact: !values["no-redact"],
+        redact: values.sarif ? false : !values["no-redact"],
       });
 
-      if (values.json) {
-        process.stdout.write(renderJson(report) + "\n");
+      if (values.sarif) {
+        writeOrPrint(renderVerifySarifReport(report, { baseDir: process.cwd() }), values.out, "SARIF 2.1.0 verify report");
+      } else if (values.html) {
+        writeOrPrint(renderVerifyHtmlReport(report), values.out, "HTML verify report", false);
+      } else if (values.json) {
+        writeOrPrint(renderJson(report), values.out, "JSON verify report");
       } else {
         process.stdout.write(renderVerifyReport(report, { color, ascii }) + "\n");
       }

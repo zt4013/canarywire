@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, relative } from "node:path";
+import type { TrapReport, TrapTimelineItem } from "../commands/trap";
+import type { VerifyReport } from "../commands/verify";
 import type { Finding, ScanReport, Severity } from "../core/types";
 import { visualize } from "../core/unicode";
 
@@ -78,6 +80,64 @@ function fingerprintFinding(f: Finding, uri: string, line: number): string {
     .slice(0, 32);
 }
 
+function fingerprintString(input: string): string {
+  return createHash("sha256").update(input).digest("hex").slice(0, 32);
+}
+
+function buildSarifDocument(
+  version: string,
+  rules: Record<string, unknown>[],
+  results: Record<string, unknown>[],
+): string {
+  const sarif = {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "CanaryWire",
+            version,
+            informationUri: "https://github.com/zt4013/canarywire",
+            rules,
+          },
+        },
+        results,
+      },
+    ],
+  };
+
+  return JSON.stringify(sarif, null, 2);
+}
+
+function ensureRule(
+  ruleIndexById: Map<string, number>,
+  rules: Record<string, unknown>[],
+  ruleId: string,
+  severity: Severity,
+  shortText: string,
+  fullText: string,
+  tags: string[],
+): number {
+  const existing = ruleIndexById.get(ruleId);
+  if (existing !== undefined) return existing;
+  const idx = rules.length;
+  ruleIndexById.set(ruleId, idx);
+  rules.push({
+    id: ruleId,
+    name: toRuleName(ruleId) || "CanaryWireRule",
+    shortDescription: { text: visualize(shortText) },
+    fullDescription: { text: visualize(fullText) },
+    helpUri: "https://github.com/zt4013/canarywire#readme",
+    defaultConfiguration: { level: mapSeverityToLevel(severity) },
+    properties: {
+      tags,
+      "security-severity": mapSeverityToScore(severity),
+    },
+  });
+  return idx;
+}
+
 /**
  * Render a strict SARIF 2.1.0 JSON document compatible with GitHub Security Code Scanning.
  */
@@ -86,27 +146,7 @@ export function renderSarifReport(report: ScanReport, opts: SarifRenderOptions =
   const rules: Record<string, unknown>[] = [];
 
   for (const f of report.findings) {
-    if (ruleIndexById.has(f.ruleId)) continue;
-    const idx = rules.length;
-    ruleIndexById.set(f.ruleId, idx);
-    rules.push({
-      id: f.ruleId,
-      name: toRuleName(f.ruleId) || "CanaryWireRule",
-      shortDescription: {
-        text: visualize(f.title),
-      },
-      fullDescription: {
-        text: visualize(f.detail),
-      },
-      helpUri: "https://github.com/zt4013/canarywire#readme",
-      defaultConfiguration: {
-        level: mapSeverityToLevel(f.severity),
-      },
-      properties: {
-        tags: ["security", "ai-agent", "mcp"],
-        "security-severity": mapSeverityToScore(f.severity),
-      },
-    });
+    ensureRule(ruleIndexById, rules, f.ruleId, f.severity, f.title, f.detail, ["security", "ai-agent", "mcp"]);
   }
 
   const results = report.findings.map((f) => {
@@ -147,23 +187,121 @@ export function renderSarifReport(report: ScanReport, opts: SarifRenderOptions =
     };
   });
 
-  const sarif = {
-    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
-    version: "2.1.0",
-    runs: [
-      {
-        tool: {
-          driver: {
-            name: "CanaryWire",
-            version: report.version,
-            informationUri: "https://github.com/zt4013/canarywire",
-            rules,
+  return buildSarifDocument(report.version, rules, results);
+}
+
+function trapRuleId(item: TrapTimelineItem): string {
+  if (item.canaryHits && item.canaryHits.length > 0) return "trap-canary-leak";
+  if (item.blocked) return "trap-blocked-egress";
+  if (item.category === "metadata") return "trap-metadata-alert";
+  if (item.category === "file-access") return "trap-file-access";
+  return "trap-egress-observed";
+}
+
+/**
+ * Render a SARIF 2.1.0 report for a `canarywire trap` dynamic sandbox execution.
+ */
+export function renderTrapSarifReport(report: TrapReport, opts: SarifRenderOptions = {}): string {
+  const ruleIndexById = new Map<string, number>();
+  const rules: Record<string, unknown>[] = [];
+  const rawTarget = report.command[0] ?? "canarywire-trap-target";
+  const targetUri = normalizeSarifUri(rawTarget, opts.baseDir);
+
+  const results = report.timeline.map((item, idx) => {
+    const ruleId = trapRuleId(item);
+    const ruleIndex = ensureRule(
+      ruleIndexById,
+      rules,
+      ruleId,
+      item.severity,
+      item.summary,
+      item.detail,
+      ["security", "ai-agent", "mcp", "sandbox"],
+    );
+    const messageText = `${visualize(item.summary)} — ${visualize(item.detail)}`;
+    const fp = fingerprintString(`${ruleId}|${targetUri}|${item.category}|${item.summary}|${idx}`);
+
+    return {
+      ruleId,
+      ruleIndex,
+      level: mapSeverityToLevel(item.severity),
+      message: { text: messageText },
+      locations: [
+        {
+          physicalLocation: {
+            artifactLocation: { uri: targetUri },
+            region: { startLine: 1 },
           },
         },
-        results,
+      ],
+      partialFingerprints: {
+        primaryLocationLineHash: fp,
       },
-    ],
-  };
+      properties: {
+        severity: item.severity,
+        category: item.category,
+        tag: item.tag,
+        offsetMs: item.offsetMs,
+        blocked: item.blocked,
+        ...(item.canaryHits && item.canaryHits.length > 0
+          ? { canaryHits: item.canaryHits.map((h) => `${h.canaryId}:${h.encoding}`) }
+          : {}),
+      },
+    };
+  });
 
-  return JSON.stringify(sarif, null, 2);
+  return buildSarifDocument(report.version, rules, results);
+}
+
+/**
+ * Render a SARIF 2.1.0 report for a `canarywire verify` integrity & rug-pull check.
+ */
+export function renderVerifySarifReport(report: VerifyReport, opts: SarifRenderOptions = {}): string {
+  const ruleIndexById = new Map<string, number>();
+  const rules: Record<string, unknown>[] = [];
+
+  const results = report.drifts.map((d) => {
+    const ruleIndex = ensureRule(
+      ruleIndexById,
+      rules,
+      d.kind,
+      d.severity,
+      d.title,
+      d.detail,
+      ["security", "ai-agent", "mcp", "supply-chain", "integrity"],
+    );
+    const uri = normalizeSarifUri(d.source, opts.baseDir);
+    const extras: string[] = [];
+    if (d.hiddenPayload) extras.push(`Hidden payload: ${visualize(d.hiddenPayload)}`);
+    if (d.before !== undefined) extras.push(`Before: ${visualize(d.before)}`);
+    if (d.after !== undefined) extras.push(`After: ${visualize(d.after)}`);
+    const messageText = `${visualize(d.title)} — ${visualize(d.detail)}${extras.length > 0 ? ` (${extras.join(" | ")})` : ""}`;
+
+    return {
+      ruleId: d.kind,
+      ruleIndex,
+      level: mapSeverityToLevel(d.severity),
+      message: { text: messageText },
+      locations: [
+        {
+          physicalLocation: {
+            artifactLocation: { uri },
+            region: { startLine: 1 },
+          },
+        },
+      ],
+      partialFingerprints: {
+        primaryLocationLineHash: fingerprintString(`${d.kind}|${uri}|${d.subject}|${d.title}`),
+      },
+      properties: {
+        severity: d.severity,
+        subject: d.subject,
+        ...(d.before !== undefined ? { before: visualize(d.before) } : {}),
+        ...(d.after !== undefined ? { after: visualize(d.after) } : {}),
+        ...(d.hiddenPayload ? { hiddenPayload: visualize(d.hiddenPayload) } : {}),
+      },
+    };
+  });
+
+  return buildSarifDocument(report.version, rules, results);
 }

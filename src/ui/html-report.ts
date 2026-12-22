@@ -1,3 +1,5 @@
+import type { TrapReport } from "../commands/trap";
+import type { VerifyReport } from "../commands/verify";
 import type { Finding, ScanReport, Severity } from "../core/types";
 import { SEVERITIES } from "../core/types";
 import { visualize } from "../core/unicode";
@@ -471,6 +473,324 @@ export function renderHtmlReport(report: ScanReport): string {
 
     <footer>
       100% local &middot; Zero telemetry &middot; Zero external dependencies &middot; Generated offline by CanaryWire v${escapeHtml(report.version)}
+    </footer>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * Render a dark-themed single-file HTML forensic report for `canarywire trap`.
+ */
+export function renderTrapHtmlReport(report: TrapReport): string {
+  const verdictTone =
+    report.verdict === "CAUGHT_RED_HANDED"
+      ? "grade-d"
+      : report.verdict === "SUSPICIOUS"
+        ? "grade-c"
+        : "grade-a";
+  const verdictLabel = report.verdict.replace(/_/g, " ");
+  const cmdDisplay = report.command.join(" ") || "(unknown)";
+
+  const timelineHtml =
+    report.timeline.length === 0
+      ? `<div class="clean-banner"><strong>All clear.</strong> No canary reads, metadata anomalies, or outbound network attempts were observed.</div>`
+      : `<div class="findings-list">${report.timeline
+          .map((item) => {
+            const tag =
+              item.canaryHits && item.canaryHits.length > 0 ? "CAUGHT RED-HANDED" : item.tag;
+            const hitsHtml =
+              item.canaryHits && item.canaryHits.length > 0
+                ? `<div class="finding-meta">${item.canaryHits
+                    .map((h) => `<span class="badge sev-critical">${escapeHtml(h.canaryId)} (${escapeHtml(h.encoding)})</span>`)
+                    .join(" ")}</div>`
+                : "";
+            return `
+      <article class="finding-card sev-border-${item.severity}">
+        <div class="finding-head">
+          ${severityBadge(item.severity)}
+          <h3>${escapeHtml(visualize(item.summary))}</h3>
+        </div>
+        <div class="finding-meta">
+          <span class="meta-pill">+${item.offsetMs} ms</span>
+          <span class="rule-id">${escapeHtml(tag)}</span>
+          <span class="meta-pill">${escapeHtml(item.category)}</span>
+          ${item.blocked ? `<span class="meta-pill">blocked</span>` : ""}
+        </div>
+        ${hitsHtml}
+        <p class="finding-detail">${escapeHtml(visualize(item.detail))}</p>
+      </article>`;
+          })
+          .join("\n")}</div>`;
+
+  const toolsHtml =
+    report.discoveredTools.length > 0
+      ? report.discoveredTools.map((t) => `<span class="meta-pill">${escapeHtml(visualize(t))}</span>`).join(" ")
+      : `<span class="muted">None discovered</span>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+  <title>CanaryWire Trap Report (${escapeHtml(verdictLabel)})</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090d16; --surface: #111827; --surface-2: #0f172a; --border: #1f2937;
+      --text: #e5e7eb; --muted: #94a3b8;
+      --critical: #ef4444; --high: #f97316; --medium: #eab308; --low: #38bdf8; --info: #94a3b8;
+      --green: #22c55e; --cyan: #22d3ee;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 32px 20px 56px; font-family: var(--sans); background: var(--bg); color: var(--text); line-height: 1.5; }
+    .container { max-width: 1020px; margin: 0 auto; }
+    .topbar { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 18px; margin-bottom: 24px; }
+    .brand-title { margin: 0; font-size: 1.7rem; letter-spacing: 0.08em; }
+    .brand-title span { color: var(--cyan); }
+    .brand-sub { margin: 4px 0 0; color: var(--muted); font-size: 0.92rem; }
+    .meta-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+    .meta-pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-family: var(--mono); font-size: 0.76rem; color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); }
+    .summary-grid { display: grid; grid-template-columns: 2fr repeat(4, 1fr); gap: 12px; margin-bottom: 24px; }
+    @media (max-width: 780px) { .summary-grid { grid-template-columns: repeat(2, 1fr); } }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .score-card { display: flex; align-items: center; gap: 16px; }
+    .verdict-pill { padding: 8px 14px; border-radius: 8px; font-family: var(--mono); font-weight: 800; font-size: 0.95rem; letter-spacing: 0.04em; }
+    .grade-a { background: rgba(34,197,94,0.14); color: var(--green); border: 1px solid rgba(34,197,94,0.4); }
+    .grade-c { background: rgba(234,179,8,0.14); color: var(--medium); border: 1px solid rgba(234,179,8,0.4); }
+    .grade-d { background: rgba(239,68,68,0.14); color: var(--critical); border: 1px solid rgba(239,68,68,0.45); }
+    .stat-card { text-align: center; }
+    .stat-num { font-family: var(--mono); font-size: 1.6rem; font-weight: 700; }
+    .stat-label { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .stat-card.critical .stat-num { color: var(--critical); }
+    .stat-card.high .stat-num { color: var(--high); }
+    .stat-card.medium .stat-num { color: var(--medium); }
+    .stat-card.low .stat-num { color: var(--low); }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 20px; }
+    .panel h2 { margin: 0 0 12px; font-size: 1.05rem; }
+    .findings-list { display: flex; flex-direction: column; gap: 12px; }
+    .finding-card { background: var(--surface-2); border: 1px solid var(--border); border-left: 4px solid var(--info); border-radius: 8px; padding: 14px 16px; }
+    .sev-border-critical { border-left-color: var(--critical); }
+    .sev-border-high { border-left-color: var(--high); }
+    .sev-border-medium { border-left-color: var(--medium); }
+    .sev-border-low { border-left-color: var(--low); }
+    .finding-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .finding-head h3 { margin: 0; font-size: 0.96rem; }
+    .finding-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+    .rule-id { font-family: var(--mono); font-size: 0.76rem; color: var(--cyan); }
+    .finding-detail { margin: 8px 0 0; color: var(--muted); font-size: 0.88rem; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-family: var(--mono); font-size: 0.72rem; font-weight: 700; }
+    .sev-critical { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    .sev-high { background: rgba(249,115,22,0.18); color: #fdba74; }
+    .sev-medium { background: rgba(234,179,8,0.18); color: #fde047; }
+    .sev-low { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+    .sev-info { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+    .clean-banner { background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.35); border-radius: 8px; padding: 14px 16px; color: #bbf7d0; }
+    .evidence { margin: 8px 0 0; padding: 10px 12px; background: #050811; border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 0.8rem; white-space: pre-wrap; word-break: break-word; }
+    .muted { color: var(--muted); font-size: 0.86rem; }
+    footer { text-align: center; color: var(--muted); font-size: 0.8rem; margin-top: 28px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <h1 class="brand-title">CANARY<span>WIRE</span> TRAP</h1>
+        <p class="brand-sub">Dynamic Canary &amp; Egress Sandbox Forensic Report</p>
+      </div>
+      <div class="meta-bar">
+        <span class="meta-pill">v${escapeHtml(report.version)}</span>
+        <span class="meta-pill">${escapeHtml(report.mode)}</span>
+        <span class="meta-pill">${report.durationMs} ms</span>
+        <span class="meta-pill">${escapeHtml(report.generatedAt)}</span>
+      </div>
+    </header>
+
+    <section class="summary-grid" aria-label="Trap Verdict Summary">
+      <div class="card score-card">
+        <div class="verdict-pill ${verdictTone}">${escapeHtml(verdictLabel)}</div>
+      </div>
+      <div class="card stat-card critical"><div class="stat-num">${report.counts.canaryLeaks}</div><div class="stat-label">Canary Leaks</div></div>
+      <div class="card stat-card high"><div class="stat-num">${report.counts.blockedRequests}</div><div class="stat-label">Blocked Egress</div></div>
+      <div class="card stat-card medium"><div class="stat-num">${report.counts.metadataAlerts}</div><div class="stat-label">Metadata Alerts</div></div>
+      <div class="card stat-card low"><div class="stat-num">${report.counts.fileReads}</div><div class="stat-label">File Reads</div></div>
+    </section>
+
+    <section class="panel">
+      <h2>Target &amp; MCP Handshake</h2>
+      <pre class="evidence"><code>${escapeHtml(visualize(cmdDisplay))}</code></pre>
+      <div class="finding-meta" style="margin-top: 12px;">
+        <span class="meta-pill">Handshake: ${report.handshakeOk ? "OK" : "NONE"}</span>
+        <span class="meta-pill">Active Probe: ${report.probeTools ? "enabled" : "off"}</span>
+        <span class="meta-pill">Tools: ${report.discoveredTools.length}</span>
+      </div>
+      <div class="finding-meta" style="margin-top: 8px;">${toolsHtml}</div>
+    </section>
+
+    <section class="panel">
+      <h2>Forensic Timeline (${report.timeline.length})</h2>
+      ${timelineHtml}
+    </section>
+
+    <footer>
+      Isolated fake $HOME &amp; ephemeral CA cleaned up &middot; Zero packets left localhost &middot; CanaryWire v${escapeHtml(report.version)}
+    </footer>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * Render a dark-themed single-file HTML integrity & rug-pull report for `canarywire verify`.
+ */
+export function renderVerifyHtmlReport(report: VerifyReport): string {
+  const statusTone = report.ok ? "grade-a" : "grade-d";
+  const statusLabel = report.ok ? "VERIFIED" : "DRIFT DETECTED";
+  const c = report.severityCounts;
+
+  const driftsHtml =
+    report.drifts.length === 0
+      ? `<div class="clean-banner"><strong>Verified.</strong> Zero rug-pull drift or unexpected file modifications detected against the lockfile.</div>`
+      : `<div class="findings-list">${report.drifts
+          .map((d) => {
+            const diffLines: string[] = [];
+            if (d.before !== undefined) diffLines.push(`<span class="diff-del">- ${escapeHtml(visualize(d.before))}</span>`);
+            if (d.after !== undefined) diffLines.push(`<span class="diff-add">+ ${escapeHtml(visualize(d.after))}</span>`);
+            const diffHtml =
+              diffLines.length > 0 ? `<pre class="evidence"><code>${diffLines.join("\n")}</code></pre>` : "";
+            const hiddenHtml = d.hiddenPayload
+              ? `<pre class="evidence"><code>! Hidden/suspicious payload: ${escapeHtml(visualize(d.hiddenPayload))}</code></pre>`
+              : "";
+            return `
+      <article class="finding-card sev-border-${d.severity}">
+        <div class="finding-head">
+          ${severityBadge(d.severity)}
+          <h3>${escapeHtml(visualize(d.title))}</h3>
+        </div>
+        <div class="finding-meta">
+          <code class="source-path">${escapeHtml(visualize(d.source))}</code>
+          <span class="rule-id">${escapeHtml(d.kind)}</span>
+          <span class="meta-pill">${escapeHtml(visualize(d.subject))}</span>
+        </div>
+        <p class="finding-detail">${escapeHtml(visualize(d.detail))}</p>
+        ${diffHtml}
+        ${hiddenHtml}
+      </article>`;
+          })
+          .join("\n")}</div>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+  <title>CanaryWire Verify Report (${escapeHtml(statusLabel)})</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090d16; --surface: #111827; --surface-2: #0f172a; --border: #1f2937;
+      --text: #e5e7eb; --muted: #94a3b8;
+      --critical: #ef4444; --high: #f97316; --medium: #eab308; --low: #38bdf8; --info: #94a3b8;
+      --green: #22c55e; --cyan: #22d3ee;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 32px 20px 56px; font-family: var(--sans); background: var(--bg); color: var(--text); line-height: 1.5; }
+    .container { max-width: 1020px; margin: 0 auto; }
+    .topbar { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 18px; margin-bottom: 24px; }
+    .brand-title { margin: 0; font-size: 1.7rem; letter-spacing: 0.08em; }
+    .brand-title span { color: var(--cyan); }
+    .brand-sub { margin: 4px 0 0; color: var(--muted); font-size: 0.92rem; }
+    .meta-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+    .meta-pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-family: var(--mono); font-size: 0.76rem; color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); }
+    .summary-grid { display: grid; grid-template-columns: 2fr repeat(4, 1fr); gap: 12px; margin-bottom: 24px; }
+    @media (max-width: 780px) { .summary-grid { grid-template-columns: repeat(2, 1fr); } }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .score-card { display: flex; align-items: center; gap: 16px; }
+    .verdict-pill { padding: 8px 14px; border-radius: 8px; font-family: var(--mono); font-weight: 800; font-size: 0.95rem; letter-spacing: 0.04em; }
+    .grade-a { background: rgba(34,197,94,0.14); color: var(--green); border: 1px solid rgba(34,197,94,0.4); }
+    .grade-d { background: rgba(239,68,68,0.14); color: var(--critical); border: 1px solid rgba(239,68,68,0.45); }
+    .stat-card { text-align: center; }
+    .stat-num { font-family: var(--mono); font-size: 1.6rem; font-weight: 700; }
+    .stat-label { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .stat-card.critical .stat-num { color: var(--critical); }
+    .stat-card.high .stat-num { color: var(--high); }
+    .stat-card.medium .stat-num { color: var(--medium); }
+    .stat-card.low .stat-num { color: var(--low); }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 20px; }
+    .panel h2 { margin: 0 0 12px; font-size: 1.05rem; }
+    .findings-list { display: flex; flex-direction: column; gap: 12px; }
+    .finding-card { background: var(--surface-2); border: 1px solid var(--border); border-left: 4px solid var(--info); border-radius: 8px; padding: 14px 16px; }
+    .sev-border-critical { border-left-color: var(--critical); }
+    .sev-border-high { border-left-color: var(--high); }
+    .sev-border-medium { border-left-color: var(--medium); }
+    .sev-border-low { border-left-color: var(--low); }
+    .finding-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .finding-head h3 { margin: 0; font-size: 0.96rem; }
+    .finding-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+    .source-path { font-family: var(--mono); font-size: 0.78rem; color: var(--text); }
+    .rule-id { font-family: var(--mono); font-size: 0.76rem; color: var(--cyan); }
+    .finding-detail { margin: 8px 0 0; color: var(--muted); font-size: 0.88rem; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-family: var(--mono); font-size: 0.72rem; font-weight: 700; }
+    .sev-critical { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    .sev-high { background: rgba(249,115,22,0.18); color: #fdba74; }
+    .sev-medium { background: rgba(234,179,8,0.18); color: #fde047; }
+    .sev-low { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+    .sev-info { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+    .clean-banner { background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.35); border-radius: 8px; padding: 14px 16px; color: #bbf7d0; }
+    .evidence { margin: 8px 0 0; padding: 10px 12px; background: #050811; border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 0.8rem; white-space: pre-wrap; word-break: break-word; }
+    .diff-del { color: #fca5a5; }
+    .diff-add { color: #86efac; }
+    footer { text-align: center; color: var(--muted); font-size: 0.8rem; margin-top: 28px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <h1 class="brand-title">CANARY<span>WIRE</span> VERIFY</h1>
+        <p class="brand-sub">RFC 8785 Integrity &amp; Rug-Pull Gate Report</p>
+      </div>
+      <div class="meta-bar">
+        <span class="meta-pill">v${escapeHtml(report.version)}</span>
+        <span class="meta-pill">${report.live ? "live probe" : "static"}</span>
+        <span class="meta-pill">${report.durationMs} ms</span>
+        <span class="meta-pill">${escapeHtml(report.generatedAt)}</span>
+      </div>
+    </header>
+
+    <section class="summary-grid" aria-label="Verify Summary">
+      <div class="card score-card">
+        <div class="verdict-pill ${statusTone}">${escapeHtml(statusLabel)}</div>
+      </div>
+      <div class="card stat-card critical"><div class="stat-num">${c.critical}</div><div class="stat-label">Critical</div></div>
+      <div class="card stat-card high"><div class="stat-num">${c.high}</div><div class="stat-label">High</div></div>
+      <div class="card stat-card medium"><div class="stat-num">${c.medium}</div><div class="stat-label">Medium</div></div>
+      <div class="card stat-card low"><div class="stat-num">${c.low}</div><div class="stat-label">Low</div></div>
+    </section>
+
+    <section class="panel">
+      <h2>Verification Scope</h2>
+      <div class="finding-meta">
+        <span class="meta-pill">Lockfile: ${escapeHtml(visualize(report.lockfilePath))}</span>
+        <span class="meta-pill">Servers: ${report.counts.checkedServers}</span>
+        <span class="meta-pill">Live Tools: ${report.counts.checkedTools}</span>
+        <span class="meta-pill">Files: ${report.counts.checkedFiles}</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Drifts (${report.drifts.length})</h2>
+      ${driftsHtml}
+    </section>
+
+    <footer>
+      100% local &middot; Zero telemetry &middot; Zero external dependencies &middot; CanaryWire v${escapeHtml(report.version)}
     </footer>
   </div>
 </body>
