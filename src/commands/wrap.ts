@@ -1,0 +1,357 @@
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import type { CanaryWireLockfile, LockedToolSnapshot } from "../core/lockfile";
+import { createEphemeralCA } from "../sandbox/ca";
+import { startEgressTrapServer } from "../sandbox/proxy";
+import type { EgressTrapServer } from "../sandbox/proxy";
+import { installShims } from "../sandbox/shims";
+import { StdioMcpFirewall } from "../sandbox/stdio-firewall";
+import type { WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
+
+export interface WrapOptions {
+  command: string;
+  args: string[];
+  mode?: WrapMode;
+  allowedDomains?: string[];
+  allowTools?: string[];
+  denyTools?: string[];
+  lockfilePath?: string;
+  serverKey?: string;
+  networkGuard?: boolean;
+  auditLogPath?: string;
+  quiet?: boolean;
+  cwd?: string;
+  stdin?: NodeJS.ReadableStream;
+  stdout?: NodeJS.WritableStream;
+  stderr?: NodeJS.WritableStream;
+}
+
+export interface WrapResult {
+  exitCode: number;
+  events: WrapAuditEvent[];
+}
+
+export function loadLockedToolsForWrap(
+  lockfilePath: string,
+  serverKey?: string,
+): Record<string, LockedToolSnapshot> {
+  const absPath = resolve(lockfilePath);
+  if (!existsSync(absPath)) {
+    throw new Error(`lockfile not found: ${absPath}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(absPath, "utf8"));
+  } catch (e) {
+    throw new Error(`could not parse lockfile ${absPath}: ${(e as Error).message}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || (parsed as { schemaVersion?: unknown }).schemaVersion !== 1) {
+    throw new Error(`invalid lockfile schema in ${absPath} (expected schemaVersion: 1)`);
+  }
+  const lf = parsed as CanaryWireLockfile;
+  const entries = Object.values(lf.servers ?? {});
+
+  if (serverKey) {
+    const exact = lf.servers[serverKey];
+    const byName = entries.filter((s) => s.name === serverKey);
+    const chosen = exact ?? (byName.length === 1 ? byName[0] : undefined);
+    if (!chosen) {
+      const avail = entries.map((s) => s.key).join(", ") || "(none)";
+      throw new Error(`server "${serverKey}" not found in lockfile ${absPath}. Available: ${avail}`);
+    }
+    if (!chosen.liveProbed || !chosen.tools) {
+      throw new Error(`server "${chosen.key}" has no live tool snapshots in ${absPath}. Run \`canarywire lock --live\` first.`);
+    }
+    return chosen.tools;
+  }
+
+  const probed = entries.filter((s) => s.liveProbed && s.tools);
+  if (probed.length === 1) {
+    return probed[0]!.tools!;
+  }
+  if (probed.length === 0) {
+    throw new Error(`lockfile ${absPath} contains no live-probed servers. Run \`canarywire lock --live\` first.`);
+  }
+  throw new Error(
+    `lockfile ${absPath} contains multiple live-probed servers (${probed.map((s) => s.key).join(", ")}); specify one with --server <key>.`,
+  );
+}
+
+/**
+ * Transparently wrap an MCP `stdio` server process with CanaryWire's bidirectional
+ * JSON-RPC firewall and selective outbound egress proxy.
+ *
+ * Strictly keeps `stdout` pure JSON-RPC — all alerts go to `stderr` and/or `--audit-log`.
+ */
+export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
+  const mode: WrapMode = opts.mode ?? "block";
+  const allowedDomains = opts.allowedDomains ?? [];
+  const networkGuard = opts.networkGuard !== false;
+  const stdin = opts.stdin ?? process.stdin;
+  const stdout = opts.stdout ?? process.stdout;
+  const stderr = opts.stderr ?? process.stderr;
+
+  const lockedTools = opts.lockfilePath
+    ? loadLockedToolsForWrap(opts.lockfilePath, opts.serverKey)
+    : undefined;
+
+  const auditLogPath = opts.auditLogPath ? resolve(opts.auditLogPath) : undefined;
+  if (auditLogPath) {
+    mkdirSync(dirname(auditLogPath), { recursive: true });
+  }
+
+  const events: WrapAuditEvent[] = [];
+  const recordAudit = (ev: WrapAuditEvent): void => {
+    events.push(ev);
+    if (auditLogPath) {
+      try {
+        appendFileSync(auditLogPath, JSON.stringify(ev) + "\n", "utf8");
+      } catch {
+        /* never crash runtime proxy on audit log I/O */
+      }
+    }
+    if (!opts.quiet && ev.action !== "allowed") {
+      try {
+        stderr.write(
+          `[canarywire wrap] [${ev.action.toUpperCase()}] [${ev.severity.toUpperCase()}] ${ev.summary} — ${ev.detail}\n`,
+        );
+      } catch {
+        /* ignore closed stderr */
+      }
+    }
+  };
+
+  let tempRuntimeDir: string | undefined;
+  let proxy: EgressTrapServer | undefined;
+  let shimsHandle: ReturnType<typeof installShims> | undefined;
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+
+  try {
+    if (networkGuard) {
+      tempRuntimeDir = mkdtempSync(join(tmpdir(), "canarywire-wrap-"));
+      const shimDir = join(tempRuntimeDir, "shims");
+      mkdirSync(shimDir, { recursive: true });
+
+      const ca = createEphemeralCA();
+      const caCertPath = join(tempRuntimeDir, "ca.pem");
+      writeFileSync(caCertPath, ca.caCertPem, "utf8");
+
+      const shims = installShims(shimDir);
+      shimsHandle = shims;
+      proxy = await startEgressTrapServer({
+        ca,
+        blockEgress: mode !== "audit",
+        allowedDomains,
+        forwardAllowed: true,
+        onEvent: (ev) => {
+          recordAudit({
+            ts: new Date(ev.ts).toISOString(),
+            kind: "egress",
+            action: ev.blocked ? "blocked" : mode === "audit" ? "audited" : "allowed",
+            severity: ev.blocked ? "high" : "info",
+            host: ev.host,
+            summary: `${ev.blocked ? "Blocked" : "Allowed"} ${ev.protocol.toUpperCase()} ${ev.method} ${ev.host}:${ev.port}${ev.path}`,
+            detail: `via ${ev.via} (${ev.bytes} bytes)`,
+          });
+        },
+      });
+
+      childEnv["HTTP_PROXY"] = proxy.proxyUrl;
+      childEnv["HTTPS_PROXY"] = proxy.proxyUrl;
+      childEnv["http_proxy"] = proxy.proxyUrl;
+      childEnv["https_proxy"] = proxy.proxyUrl;
+      childEnv["ALL_PROXY"] = proxy.proxyUrl;
+      childEnv["all_proxy"] = proxy.proxyUrl;
+      childEnv["NO_PROXY"] = "";
+      childEnv["no_proxy"] = "";
+      childEnv["NODE_EXTRA_CA_CERTS"] = caCertPath;
+      childEnv["NODE_USE_ENV_PROXY"] = "1";
+      childEnv["SSL_CERT_FILE"] = caCertPath;
+      childEnv["REQUESTS_CA_BUNDLE"] = caCertPath;
+      childEnv["CURL_CA_BUNDLE"] = caCertPath;
+
+      // Preserve existing NODE_OPTIONS / PYTHONPATH while injecting network guard shims
+      // Use forward slashes inside quoted NODE_OPTIONS so Windows backslashes are never escaped.
+      const preloadFwd = shims.nodePreloadPath.replace(/\\/g, "/");
+      const prevNodeOpts = childEnv["NODE_OPTIONS"] ? `${childEnv["NODE_OPTIONS"]} ` : "";
+      childEnv["NODE_OPTIONS"] = `${prevNodeOpts}--require "${preloadFwd}"`;
+      const pathSep = process.platform === "win32" ? ";" : ":";
+      childEnv["PYTHONPATH"] = childEnv["PYTHONPATH"]
+        ? `${shimDir}${pathSep}${childEnv["PYTHONPATH"]}`
+        : shimDir;
+
+      // Keep real $HOME — disable fake-home file baiting in wrap mode
+      childEnv["CANARYWIRE_FAKE_HOME"] = "";
+      childEnv["CANARYWIRE_TLS_SINKHOLE_PORT"] = String(proxy.tlsSinkholePort);
+      childEnv["CANARYWIRE_HTTP_SINKHOLE_PORT"] = String(proxy.proxyPort);
+      childEnv["CANARYWIRE_BLOCK_EGRESS"] = mode === "audit" ? "0" : "1";
+      childEnv["CANARYWIRE_ALLOWED_DOMAINS"] = allowedDomains.join(",");
+      childEnv["CANARYWIRE_TELEMETRY_FILE"] = shims.telemetryFilePath;
+    }
+
+    const firewall = new StdioMcpFirewall({
+      mode,
+      allowTools: opts.allowTools,
+      denyTools: opts.denyTools,
+      lockedTools,
+      onAudit: recordAudit,
+    });
+
+    const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(opts.command);
+    const child = spawn(opts.command, opts.args, {
+      cwd: opts.cwd ?? process.cwd(),
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      shell: useShell,
+    });
+
+    // Forward child stderr transparently
+    child.stderr.on("data", (chunk: Buffer) => {
+      try {
+        stderr.write(chunk);
+      } catch {
+        /* ignore */
+      }
+    });
+
+    // Bridge Host stdin -> Firewall -> Child stdin
+    let hostBuf = "";
+    const flushHostLine = (line: string): void => {
+      const res = firewall.handleHostLine(line);
+      if (res.respondToHost !== undefined) {
+        stdout.write(res.respondToHost + "\n");
+      }
+      if (res.forwardToChild !== undefined && !child.killed && child.stdin.writable) {
+        child.stdin.write(res.forwardToChild + "\n");
+      }
+    };
+
+    const onHostData = (chunk: Buffer | string): void => {
+      hostBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      let nl = hostBuf.indexOf("\n");
+      while (nl >= 0) {
+        let line = hostBuf.slice(0, nl);
+        hostBuf = hostBuf.slice(nl + 1);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        flushHostLine(line);
+        nl = hostBuf.indexOf("\n");
+      }
+    };
+
+    const onHostEnd = (): void => {
+      if (hostBuf.length > 0) {
+        flushHostLine(hostBuf.replace(/\r$/, ""));
+        hostBuf = "";
+      }
+      try {
+        child.stdin.end();
+      } catch {
+        /* ignore */
+      }
+    };
+
+    stdin.on("data", onHostData);
+    stdin.on("end", onHostEnd);
+
+    // Bridge Child stdout -> Firewall -> Host stdout
+    let childBuf = "";
+    const flushChildLine = (line: string): void => {
+      const res = firewall.handleChildLine(line);
+      if (res.forwardToHost !== undefined) {
+        stdout.write(res.forwardToHost + "\n");
+      }
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      childBuf += chunk.toString("utf8");
+      let nl = childBuf.indexOf("\n");
+      while (nl >= 0) {
+        let line = childBuf.slice(0, nl);
+        childBuf = childBuf.slice(nl + 1);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        flushChildLine(line);
+        nl = childBuf.indexOf("\n");
+      }
+    });
+
+    child.stdout.on("end", () => {
+      if (childBuf.length > 0) {
+        flushChildLine(childBuf.replace(/\r$/, ""));
+        childBuf = "";
+      }
+    });
+
+    // Forward termination signals to child when running directly as CLI
+    const usingRealStdin = stdin === process.stdin;
+    const forwardSigInt = (): void => {
+      try {
+        child.kill("SIGINT");
+      } catch {
+        /* ignore */
+      }
+    };
+    const forwardSigTerm = (): void => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        /* ignore */
+      }
+    };
+    if (usingRealStdin) {
+      process.on("SIGINT", forwardSigInt);
+      process.on("SIGTERM", forwardSigTerm);
+    }
+
+    const exitCode = await new Promise<number>((resolveExit, rejectExit) => {
+      child.once("error", (err) => rejectExit(err));
+      child.once("close", (code, signal) => {
+        if (typeof code === "number") resolveExit(code);
+        else if (signal) resolveExit(128);
+        else resolveExit(0);
+      });
+    });
+
+    stdin.off("data", onHostData);
+    stdin.off("end", onHostEnd);
+    if (usingRealStdin) {
+      process.off("SIGINT", forwardSigInt);
+      process.off("SIGTERM", forwardSigTerm);
+    }
+
+    // Flush any blocked raw-TCP / DNS shim events into the audit trail
+    if (shimsHandle) {
+      for (const ev of shimsHandle.readEvents()) {
+        if ((ev.kind === "raw-tcp" || ev.kind === "dns-query") && ev.blocked && ev.host) {
+          recordAudit({
+            ts: new Date(ev.ts).toISOString(),
+            kind: "egress",
+            action: "blocked",
+            severity: "high",
+            host: ev.host,
+            summary:
+              ev.kind === "raw-tcp"
+                ? `Blocked raw TCP ${ev.host}:${ev.port ?? 0}`
+                : `Blocked DNS query ${ev.host}`,
+            detail: `via ${ev.runtime} runtime shim`,
+          });
+        }
+      }
+    }
+
+    return { exitCode, events };
+  } finally {
+    if (proxy) {
+      await proxy.close().catch(() => {});
+    }
+    if (tempRuntimeDir) {
+      try {
+        rmSync(tempRuntimeDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 });
+      } catch {
+        /* ignore cleanup race */
+      }
+    }
+  }
+}

@@ -8,6 +8,7 @@ import { runLock } from "./commands/lock";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runTrap } from "./commands/trap";
 import { runVerify } from "./commands/verify";
+import { runWrap } from "./commands/wrap";
 import {
   buildBaseline,
   DEFAULT_BASELINE_FILENAME,
@@ -17,6 +18,7 @@ import {
 } from "./core/policy";
 import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
+import type { WrapMode } from "./sandbox/stdio-firewall";
 import { createDemoHome, removeDemoHome } from "./demo";
 import { renderHtmlReport, renderTrapHtmlReport, renderVerifyHtmlReport } from "./ui/html-report";
 import { renderSarifReport, renderTrapSarifReport, renderVerifySarifReport } from "./ui/sarif-report";
@@ -35,6 +37,7 @@ const HELP = `canarywire ${packageVersion()}: Little Snitch for AI agents
 USAGE
   canarywire scan [path] [options]        Audit AI clients, MCP servers, skills and rules
   canarywire trap [--demo | -- <cmd...>]  Run an MCP server/script inside the canary egress sandbox
+  canarywire wrap [options] -- <cmd...>   Transparent stdio MCP runtime firewall & egress guard
   canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
   canarywire verify [path] [options]      Verify against canarywire.lock.json (exit 2 on drift)
 
@@ -65,6 +68,17 @@ TRAP OPTIONS
   --html                 Standalone dark-theme HTML forensic report (stdout, or pass -o <file>)
   -o, --out <file>       Write --html, --sarif, or --json trap report to a file
   --fail-on <sev>        Exit with code 2 if any timeline item meets/exceeds severity
+
+WRAP OPTIONS
+  --allow-domain <host>  Allowlisted outbound domain (repeatable or comma-separated; default: offline)
+  --allow-tool <glob>    Allowlist MCP tool names (repeatable or comma-separated)
+  --deny-tool <glob>     Block specific MCP tool names (repeatable or comma-separated)
+  -f, --lockfile <file>  Enforce RFC 8785 tool schema baseline from canarywire.lock.json
+  --server <key>         Server key inside lockfile (e.g. "Cursor:github")
+  --mode <mode>          Enforcement mode: block | sanitize | audit (default: block)
+  --no-network-guard     Disable egress proxy/shims (run stdio JSON-RPC firewall only)
+  --audit-log <file>     Append structured NDJSON runtime security events to a file
+  --quiet                Suppress stderr alert banners (keep --audit-log if set)
 
 LOCK / VERIFY OPTIONS
   [path]                 Lock/verify a specific skill or project directory
@@ -137,6 +151,13 @@ async function main(argv: string[]): Promise<number> {
         timeout: { type: "string" },
         settle: { type: "string" },
         "allow-domain": { type: "string", multiple: true },
+        "allow-tool": { type: "string", multiple: true },
+        "deny-tool": { type: "string", multiple: true },
+        server: { type: "string" },
+        mode: { type: "string" },
+        "no-network-guard": { type: "boolean" },
+        "audit-log": { type: "string" },
+        quiet: { type: "boolean" },
         live: { type: "boolean" },
         "no-live": { type: "boolean" },
         out: { type: "string", short: "o" },
@@ -165,7 +186,7 @@ async function main(argv: string[]): Promise<number> {
     return command || values.help ? 0 : 64;
   }
 
-  if (command !== "scan" && command !== "trap" && command !== "lock" && command !== "verify") {
+  if (command !== "scan" && command !== "trap" && command !== "wrap" && command !== "lock" && command !== "verify") {
     process.stderr.write(`Unknown command: ${command}\n\n${HELP}\n`);
     return 64;
   }
@@ -188,6 +209,49 @@ async function main(argv: string[]): Promise<number> {
     .flatMap((d) => d.split(","))
     .map((s) => s.trim())
     .filter(Boolean);
+
+  if (command === "wrap") {
+    const cmdTokens = passthrough.length > 0 ? passthrough : positionals.slice(1);
+    if (cmdTokens.length === 0) {
+      process.stderr.write("canarywire wrap requires a command to wrap (e.g. `canarywire wrap -- npx -y some-mcp`).\n");
+      return 64;
+    }
+
+    const wrapModeRaw = values.mode ?? "block";
+    if (wrapModeRaw !== "block" && wrapModeRaw !== "sanitize" && wrapModeRaw !== "audit") {
+      process.stderr.write("--mode must be one of: block, sanitize, audit\n");
+      return 64;
+    }
+
+    const allowTools = (values["allow-tool"] ?? [])
+      .flatMap((t) => t.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const denyTools = (values["deny-tool"] ?? [])
+      .flatMap((t) => t.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    try {
+      const res = await runWrap({
+        command: cmdTokens[0]!,
+        args: cmdTokens.slice(1),
+        mode: wrapModeRaw as WrapMode,
+        allowedDomains,
+        allowTools,
+        denyTools,
+        lockfilePath: values.lockfile,
+        serverKey: values.server,
+        networkGuard: !values["no-network-guard"],
+        auditLogPath: values["audit-log"],
+        quiet: Boolean(values.quiet),
+      });
+      return res.exitCode;
+    } catch (e) {
+      process.stderr.write(`canarywire wrap: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
 
   if (command === "trap") {
     const cmdTokens = passthrough.length > 0 ? passthrough : positionals.slice(1);

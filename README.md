@@ -135,11 +135,11 @@ Detects 12 high-signal risk classes with near-zero false positives:
 - **Secrets & Supply Chain**: vendor-prefixed secrets + Shannon entropy filter (masked previews only), `curl | sh` launchers, unpinned `npx -y` / `uvx` packages, plain-HTTP remote endpoints, over-broad filesystem roots (`/`, `~`, `$HOME`), and toxic `filesystem/shell + network` capability combos.
 - **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json`, `--sarif` (SARIF 2.1.0 for GitHub Code Scanning), `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), `--fail-on <critical|high|medium|low>`, `.canarywirerc.json` suppression policies (`--config` / `--no-config`, with glob matching & optional ISO `expires` dates), and incremental baselines (`--baseline` / `--update-baseline`).
 
-### 1b. Official GitHub Action (`zt4013/canarywire@v0.5.0`)
+### 1b. Official GitHub Action (`zt4013/canarywire@v0.6.0`)
 Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:` and `baseline:` inputs):
 
 ```yaml
-- uses: zt4013/canarywire@v0.5.0
+- uses: zt4013/canarywire@v0.6.0
   with:
     path: "."
     fail-on: "high"
@@ -156,13 +156,39 @@ Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically sc
 - **Zero plaintext secrets in lockfile**: `env` and `headers` are hashed locally; raw values are never written to `canarywire.lock.json`.
 - `canarywire verify` returns exit code **`0`** on zero drift and **`2`** on any rug-pull, added tool, config tamper, or file mutation — ready for Git `pre-commit` hooks and CI pipelines. Supports `--json`, `--sarif`, and `--html` (with optional `-o <file>`).
 
+### 4. `wrap [options] -- <cmd...>` — Transparent `stdio` MCP Runtime Firewall
+Drop `canarywire wrap` directly into Cursor, Claude Code, or Antigravity `mcp.json` to turn CanaryWire into a live runtime guard without altering how your AI host talks to the MCP server:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": [
+        "-y", "canarywire", "wrap",
+        "--allow-domain", "api.github.com",
+        "--deny-tool", "delete_*",
+        "--lockfile", "./canarywire.lock.json",
+        "--mode", "sanitize",
+        "--audit-log", "./canarywire-audit.jsonl",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-github@2025.4.8"
+      ]
+    }
+  }
+}
+```
+- **Pure `stdout` JSON-RPC framing**: alerts go exclusively to `stderr` and optional NDJSON `--audit-log`.
+- **Live rug-pull & indirect injection defense**: verifies `tools/list` against `--lockfile` (or mid-session TOFU pinning), enforces `--allow-tool` / `--deny-tool`, and blocks or strips invisible Unicode Tags in `tools/call` outputs (`--mode block | sanitize | audit`).
+- **Selective egress control**: allowlisted HTTPS domains pass through natively (`CONNECT` TCP passthrough) while unauthorized outbound requests are blocked (`451`) and logged.
+
 ---
 
 ## Honest Threat-Model Boundary
 
-CanaryWire v0.5.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
+CanaryWire v0.6.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
 - **Covered**: Node.js MCP servers & scripts, Python MCP servers & scripts, and any Go/Rust/curl/shell binary that honors standard `HTTP_PROXY` / `HTTPS_PROXY` / `SSL_CERT_FILE` environment variables (~95% of the current MCP ecosystem).
-- **Not covered in v0.5.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
+- **Not covered in v0.6.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
 
 ---
 

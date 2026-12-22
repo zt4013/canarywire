@@ -391,7 +391,7 @@ async function tryStreamableHttp(
         params: {
           protocolVersion: "2025-03-26",
           capabilities: {},
-          clientInfo: { name: "canarywire-lock", version: opts.clientVersion ?? "0.5.0" },
+          clientInfo: { name: "canarywire-lock", version: opts.clientVersion ?? "0.6.0" },
         },
       },
       1,
@@ -708,7 +708,7 @@ async function tryLegacySse(
         params: {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "canarywire-lock", version: opts.clientVersion ?? "0.5.0" },
+          clientInfo: { name: "canarywire-lock", version: opts.clientVersion ?? "0.6.0" },
         },
       },
       1,

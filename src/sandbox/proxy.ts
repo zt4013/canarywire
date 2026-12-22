@@ -1,5 +1,6 @@
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
+import { connect as netConnect } from "node:net";
 import type { Socket } from "node:net";
 import { createSecureContext, createServer as createTlsServer, TLSSocket } from "node:tls";
 import type { Server as TlsServer } from "node:tls";
@@ -24,7 +25,7 @@ export interface EgressCaptureEvent {
   bytes: number;
   blocked: boolean;
   canaryHits: CanaryMatch[];
-  via: "http-proxy" | "connect-mitm" | "tls-sinkhole";
+  via: "http-proxy" | "connect-mitm" | "connect-passthrough" | "tls-sinkhole";
 }
 
 export interface EgressTrapServer {
@@ -65,13 +66,22 @@ function splitHostPort(raw: string | undefined, defaultPort: number): { host: st
 
 export async function startEgressTrapServer(opts: {
   ca: EphemeralCA;
-  vault: CanaryVault;
+  vault?: CanaryVault;
   blockEgress: boolean;
   allowedDomains: string[];
+  /** When true (used by `wrap`), forward allowed HTTP/HTTPS requests to real upstream hosts. */
+  forwardAllowed?: boolean;
+  /** Optional real-time callback invoked whenever an egress event is recorded. */
+  onEvent?: (ev: EgressCaptureEvent) => void;
 }): Promise<EgressTrapServer> {
   const events: EgressCaptureEvent[] = [];
   const allowed = new Set(opts.allowedDomains.map((d) => d.trim().toLowerCase()).filter(Boolean));
   const sockets = new Set<Socket>();
+
+  const recordEvent = (ev: EgressCaptureEvent): void => {
+    events.push(ev);
+    opts.onEvent?.(ev);
+  };
 
   const trackSocket = (s: Socket): void => {
     sockets.add(s);
@@ -123,11 +133,11 @@ export async function startEgressTrapServer(opts: {
         body,
       ]);
 
-      const canaryHits = opts.vault.matchPayload(combined);
+      const canaryHits = opts.vault ? opts.vault.matchPayload(combined) : [];
       const headerBytes = Buffer.byteLength(headerDump, "utf8");
       const blocked = canaryHits.length > 0 || (opts.blockEgress && !isHostAllowed(host, allowed));
 
-      events.push({
+      recordEvent({
         ts: Date.now(),
         protocol: meta.protocol,
         method: (req.method ?? "GET").toUpperCase(),
@@ -139,6 +149,47 @@ export async function startEgressTrapServer(opts: {
         canaryHits,
         via: meta.via,
       });
+
+      if (opts.forwardAllowed && !blocked && meta.protocol === "http") {
+        const fwdHeaders: Record<string, string | string[] | undefined> = { ...req.headers };
+        delete fwdHeaders["proxy-connection"];
+        delete fwdHeaders["proxy-authorization"];
+        fwdHeaders["host"] = port === 80 ? host : `${host}:${port}`;
+
+        const upstream = httpRequest(
+          {
+            host,
+            port,
+            path,
+            method: req.method ?? "GET",
+            headers: { ...fwdHeaders, connection: "close" },
+            agent: false,
+          },
+          (upRes) => {
+            try {
+              res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+              upRes.pipe(res);
+            } catch {
+              upRes.destroy();
+            }
+          },
+        );
+        upstream.on("error", (err) => {
+          try {
+            if (!res.headersSent) {
+              res.writeHead(502, { "Content-Type": "application/json", Connection: "close" });
+              res.end(JSON.stringify({ error: "upstream-error", detail: err.message }));
+            } else {
+              res.end();
+            }
+          } catch {
+            /* ignore */
+          }
+        });
+        if (body.length > 0) upstream.write(body);
+        upstream.end();
+        return;
+      }
 
       const payload = JSON.stringify({
         blocked: true,
@@ -178,6 +229,47 @@ export async function startEgressTrapServer(opts: {
     trackSocket(clientSocket);
     const { host, port } = splitHostPort(req.url, 443);
 
+    // In `wrap` mode (`forwardAllowed: true`), allowlisted HTTPS hosts use native
+    // end-to-end TCP passthrough so TLS pinning and latency are unaffected.
+    if (opts.forwardAllowed && (!opts.blockEgress || isHostAllowed(host, allowed))) {
+      recordEvent({
+        ts: Date.now(),
+        protocol: "https",
+        method: "CONNECT",
+        host,
+        port,
+        path: "/",
+        bytes: head.length,
+        blocked: false,
+        canaryHits: [],
+        via: "connect-passthrough",
+      });
+      const upstream = netConnect(port, host, () => {
+        try {
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (head && head.length > 0) upstream.write(head);
+          upstream.pipe(clientSocket);
+          clientSocket.pipe(upstream);
+        } catch {
+          upstream.destroy();
+          clientSocket.destroy();
+        }
+      });
+      trackSocket(upstream);
+      upstream.on("error", () => {
+        try {
+          if (!clientSocket.destroyed) {
+            clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            clientSocket.destroy();
+          }
+        } catch {
+          /* ignore */
+        }
+      });
+      clientSocket.on("close", () => upstream.destroy());
+      return;
+    }
+
     clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
 
     const leafCert = opts.ca.issueLeafCert(host);
@@ -191,7 +283,7 @@ export async function startEgressTrapServer(opts: {
     let handledHttp = false;
     tlsSock.on("error", () => {
       if (!handledHttp) {
-        events.push({
+        recordEvent({
           ts: Date.now(),
           protocol: "https",
           method: "CONNECT",
@@ -200,7 +292,7 @@ export async function startEgressTrapServer(opts: {
           path: "(tls-handshake-aborted)",
           bytes: head.length,
           blocked: true,
-          canaryHits: opts.vault.matchPayload(host),
+          canaryHits: opts.vault ? opts.vault.matchPayload(host) : [],
           via: "connect-mitm",
         });
       }

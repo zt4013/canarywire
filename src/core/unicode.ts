@@ -234,3 +234,63 @@ export function scanUnicode(text: string): HiddenCharGroup[] {
   const rank: Record<Severity, number> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
   return groups.sort((x, y) => rank[y.severity] - rank[x.severity] || x.category.localeCompare(y.category));
 }
+
+/**
+ * Remove suspicious invisible / hidden Unicode characters while preserving
+ * legitimate sequences (emoji ZWJ, flag emoji tag sequences, Arabic/Indic ZWNJ,
+ * CJK IVS, keycap selectors, and leading BOM).
+ */
+export function stripInvisibleUnicode(text: string): { text: string; removedCount: number } {
+  const chars = Array.from(text);
+  const out: string[] = [];
+  let removedCount = 0;
+
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    const cp = ch.codePointAt(0)!;
+    const prev = i > 0 ? chars[i - 1]! : "";
+    const next = i + 1 < chars.length ? chars[i + 1]! : "";
+
+    if (isTag(cp)) {
+      let j = i;
+      while (j < chars.length && isTag(chars[j]!.codePointAt(0)!)) j++;
+      const beforeRun = i > 0 ? chars[i - 1]!.codePointAt(0)! : -1;
+      if (beforeRun === BLACK_FLAG) {
+        for (let k = i; k < j; k++) out.push(chars[k]!);
+      } else {
+        removedCount += j - i;
+      }
+      i = j - 1;
+      continue;
+    }
+
+    if (isBidi(cp) || isControl(cp)) {
+      removedCount++;
+      continue;
+    }
+
+    if (isZeroWidth(cp)) {
+      let legit = false;
+      if (cp === 0xfeff && i === 0) legit = true;
+      else if (cp === 0x200d) legit = EMOJI.test(prev) || EMOJI.test(next) || prev === "\ufe0f" || JOINER_SCRIPTS.test(prev);
+      else if (cp === 0x200c) legit = JOINER_SCRIPTS.test(prev) || JOINER_SCRIPTS.test(next);
+      if (legit) out.push(ch);
+      else removedCount++;
+      continue;
+    }
+
+    if (isVariationSelector(cp)) {
+      const legit =
+        cp >= 0xe0100
+          ? HAN.test(prev)
+          : EMOJI.test(prev) || KEYCAP_BASE.test(prev) || HAN.test(prev) || prev === "\u20e3";
+      if (legit) out.push(ch);
+      else removedCount++;
+      continue;
+    }
+
+    out.push(ch);
+  }
+
+  return { text: out.join(""), removedCount };
+}
