@@ -5,9 +5,12 @@ import { scanInjection } from "../core/injection";
 import { buildToolSnapshot } from "../core/lockfile";
 import type { LockedToolSnapshot } from "../core/lockfile";
 import { matchGlob } from "../core/policy";
+import { SessionTaintTracker } from "../core/taint";
+import type { RequestTaintContext, TaintSummary } from "../core/taint";
 import { SEVERITY_ORDER } from "../core/types";
 import type { Severity } from "../core/types";
 import { scanUnicode, stripInvisibleUnicode } from "../core/unicode";
+import type { ApprovalDecision } from "./daemon-client";
 import { inspectLiveTools } from "./mcp-probe";
 import type { DiscoveredMcpTool } from "./mcp-probe";
 
@@ -19,18 +22,22 @@ import type { DiscoveredMcpTool } from "./mcp-probe";
  * Antigravity, etc.) and an MCP server:
  * - Enforces `--allow-tool` / `--deny-tool` call policies before execution.
  * - Runs outbound argument DLP to block or redact secrets/credentials in `tools/call`.
+ * - Tracks cross-tool session taint (sensitive file reads / secret outputs -> outbound exfil).
+ * - Supports real-time interactive `--mode prompt` approvals via local daemon (fail-closed).
  * - Verifies `tools/list` against an RFC 8785 lockfile or pagination-aware mid-session TOFU pin.
  * - Detects and blocks or sanitizes hidden Unicode Tags & indirect prompt
  *   injection in both tool metadata and `tools/call` / `resources/read` outputs.
  */
 
-export type WrapMode = "block" | "sanitize" | "audit";
+export type WrapMode = "block" | "sanitize" | "audit" | "prompt";
 
 export interface WrapAuditEvent {
   ts: string;
   kind:
     | "tool-call-policy"
     | "tool-call-dlp"
+    | "taint-source"
+    | "taint-exfil"
     | "tools-list-rugpull"
     | "tools-list-poison"
     | "tool-output-poison"
@@ -44,6 +51,15 @@ export interface WrapAuditEvent {
   host?: string;
 }
 
+export interface PromptApprovalRequest {
+  kind: WrapAuditEvent["kind"];
+  severity: Severity;
+  toolName?: string;
+  summary: string;
+  detail: string;
+  timeoutMs: number;
+}
+
 export interface StdioFirewallOptions {
   mode: WrapMode;
   allowTools?: string[];
@@ -51,6 +67,9 @@ export interface StdioFirewallOptions {
   lockedTools?: Record<string, LockedToolSnapshot>;
   dlp?: DlpAction;
   dlpPatterns?: DlpCustomPattern[];
+  taint?: boolean;
+  promptTimeoutMs?: number;
+  requestApproval?: (req: PromptApprovalRequest) => Promise<ApprovalDecision>;
   onAudit?: (event: WrapAuditEvent) => void;
 }
 
@@ -67,9 +86,11 @@ interface InFlightRequest {
   method: string;
   toolName?: string;
   cursor?: string;
+  taintCtx?: RequestTaintContext;
 }
 
 const MAX_INFLIGHT = 2048;
+const DEFAULT_PROMPT_TIMEOUT_MS = 30_000;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -93,6 +114,11 @@ export class StdioMcpFirewall {
   private readonly lockedTools?: Record<string, LockedToolSnapshot>;
   private readonly dlp: DlpAction;
   private readonly dlpPatterns?: DlpCustomPattern[];
+  private readonly taintEnabled: boolean;
+  private readonly taint = new SessionTaintTracker();
+  private readonly promptTimeoutMs: number;
+  private readonly requestApproval?: (req: PromptApprovalRequest) => Promise<ApprovalDecision>;
+  private readonly approvedSessionKeys = new Set<string>();
   private readonly onAudit?: (event: WrapAuditEvent) => void;
 
   private readonly inFlight = new Map<string, InFlightRequest>();
@@ -106,9 +132,42 @@ export class StdioMcpFirewall {
     this.lockedTools = opts.lockedTools;
     this.dlp =
       opts.dlp ??
-      (opts.mode === "block" ? "block" : opts.mode === "sanitize" ? "redact" : "audit");
+      (opts.mode === "block" || opts.mode === "prompt"
+        ? "block"
+        : opts.mode === "sanitize"
+          ? "redact"
+          : "audit");
     this.dlpPatterns = opts.dlpPatterns;
+    this.taintEnabled = opts.taint !== false;
+    this.promptTimeoutMs = opts.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
+    this.requestApproval = opts.requestApproval;
     this.onAudit = opts.onAudit;
+  }
+
+  getTaintSummary(): TaintSummary {
+    return this.taint.getSummary();
+  }
+
+  private async askPromptApproval(req: Omit<PromptApprovalRequest, "timeoutMs">): Promise<ApprovalDecision> {
+    const cacheKey = `${req.kind}:${req.toolName ?? ""}`;
+    if (this.approvedSessionKeys.has(cacheKey)) {
+      return "allow_session";
+    }
+    if (!this.requestApproval) {
+      return "deny";
+    }
+    try {
+      const decision = await this.requestApproval({
+        ...req,
+        timeoutMs: this.promptTimeoutMs,
+      });
+      if (decision === "allow_session") {
+        this.approvedSessionKeys.add(cacheKey);
+      }
+      return decision;
+    } catch {
+      return "deny";
+    }
   }
 
   private emit(ev: Omit<WrapAuditEvent, "ts">): void {
@@ -187,6 +246,9 @@ export class StdioMcpFirewall {
         }
       }
 
+      let forwardLine = rawLine;
+      let effectiveArgs: unknown = params?.["arguments"];
+
       // Outbound argument DLP inspection
       if (this.dlp !== "off" && params && params["arguments"] !== undefined) {
         if (this.dlp === "block") {
@@ -231,13 +293,11 @@ export class StdioMcpFirewall {
               summary: `Redacted ${dlpFindings.length} outbound secret(s) in tools/call "${toolName}"`,
               detail: `${top.category} at "${top.fieldPath}" (${top.preview})`,
             });
-            if (hasId) this.trackRequest(String(id), { method, toolName });
-            return {
-              forwardToChild: JSON.stringify({
-                ...msg,
-                params: { ...params, arguments: redacted },
-              }),
-            };
+            effectiveArgs = redacted;
+            forwardLine = JSON.stringify({
+              ...msg,
+              params: { ...params, arguments: redacted },
+            });
           }
         } else if (this.dlp === "audit") {
           const dlpFindings = scanArgumentsForDlp(params["arguments"], {
@@ -257,8 +317,50 @@ export class StdioMcpFirewall {
         }
       }
 
-      if (hasId) this.trackRequest(String(id), { method, toolName });
-      return { forwardToChild: rawLine };
+      // Cross-tool taint exfiltration inspection
+      if (this.taintEnabled && effectiveArgs !== undefined) {
+        const taintMatches = this.taint.checkOutboundArguments(effectiveArgs);
+        if (taintMatches.length > 0) {
+          const m = taintMatches[0]!;
+          const detail = `Tainted value from ${m.sourceLabel} leaked at "${m.fieldPath}" via ${m.encoding} (${m.preview}, sha256:${m.tokenHash})`;
+          if (this.mode === "audit") {
+            this.emit({
+              kind: "taint-exfil",
+              action: "audited",
+              severity: "critical",
+              toolName,
+              summary: `Cross-tool taint exfiltration detected in "${toolName}" (audit mode)`,
+              detail,
+            });
+          } else {
+            this.emit({
+              kind: "taint-exfil",
+              action: "blocked",
+              severity: "critical",
+              toolName,
+              summary: `Blocked cross-tool taint exfiltration via "${toolName}"`,
+              detail,
+            });
+            if (hasId) {
+              return {
+                respondToHost: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32004,
+                    message: `CanaryWire Taint Guard blocked exfiltration of sensitive data from ${m.sourceLabel} via "${toolName}"`,
+                  },
+                }),
+              };
+            }
+            return {};
+          }
+        }
+      }
+
+      const taintCtx = this.taintEnabled ? this.taint.classifyRequest(toolName, params) : undefined;
+      if (hasId) this.trackRequest(String(id), { method, toolName, taintCtx });
+      return { forwardToChild: forwardLine };
     }
 
     if (method === "tools/list" && hasId) {
@@ -271,10 +373,234 @@ export class StdioMcpFirewall {
       return { forwardToChild: rawLine };
     }
 
+    if (method === "resources/read" && hasId) {
+      const params = isRecord(msg["params"]) ? msg["params"] : undefined;
+      const taintCtx = this.taintEnabled ? this.taint.classifyRequest("resources/read", params) : undefined;
+      this.trackRequest(String(id), { method, toolName: "resources/read", taintCtx });
+      return { forwardToChild: rawLine };
+    }
+
     if (method && hasId) {
       this.trackRequest(String(id), { method });
     }
     return { forwardToChild: rawLine };
+  }
+
+  /**
+   * Async host-line handler supporting real-time interactive `--mode prompt`
+   * approvals via local daemon. Delegates directly to `handleHostLine` when
+   * `mode !== "prompt"`.
+   */
+  async handleHostLineAsync(rawLine: string): Promise<HostLineResult> {
+    if (this.mode !== "prompt") {
+      return this.handleHostLine(rawLine);
+    }
+
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith("{")) return { forwardToChild: rawLine };
+
+    let msg: unknown;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return { forwardToChild: rawLine };
+    }
+    if (!isRecord(msg)) return { forwardToChild: rawLine };
+
+    const method = typeof msg["method"] === "string" ? msg["method"] : undefined;
+    const id = msg["id"];
+    const hasId = typeof id === "number" || typeof id === "string";
+
+    if (method !== "tools/call") {
+      return this.handleHostLine(rawLine);
+    }
+
+    const params = isRecord(msg["params"]) ? msg["params"] : undefined;
+    const toolName = typeof params?.["name"] === "string" ? params["name"] : "";
+
+    // 1) Tool policy check with interactive prompt
+    const decision = this.isToolAllowed(toolName);
+    if (!decision.allowed) {
+      const reason = decision.reason ?? "blocked by tool policy";
+      const approval = await this.askPromptApproval({
+        kind: "tool-call-policy",
+        severity: "high",
+        toolName,
+        summary: `Approval required for tools/call "${toolName}"`,
+        detail: reason,
+      });
+      if (approval === "deny") {
+        this.emit({
+          kind: "tool-call-policy",
+          action: "blocked",
+          severity: "high",
+          toolName,
+          summary: `Denied tools/call "${toolName}" (prompt)`,
+          detail: reason,
+        });
+        if (hasId) {
+          return {
+            respondToHost: JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code: -32001,
+                message: `CanaryWire prompt denied tool call "${toolName}" (${reason})`,
+              },
+            }),
+          };
+        }
+        return {};
+      }
+      this.emit({
+        kind: "tool-call-policy",
+        action: "allowed",
+        severity: "info",
+        toolName,
+        summary: `Approved tools/call "${toolName}" (${approval})`,
+        detail: reason,
+      });
+    }
+
+    let forwardLine = rawLine;
+    let effectiveArgs: unknown = params?.["arguments"];
+
+    // 2) Outbound DLP check with interactive prompt (when dlp === "block")
+    if (this.dlp !== "off" && params && params["arguments"] !== undefined) {
+      if (this.dlp === "redact") {
+        const { redacted, findings: dlpFindings } = redactArgumentsForDlp(params["arguments"], {
+          customPatterns: this.dlpPatterns,
+        });
+        if (dlpFindings.length > 0) {
+          const top = pickTopDlpFinding(dlpFindings);
+          this.emit({
+            kind: "tool-call-dlp",
+            action: "sanitized",
+            severity: top.severity,
+            toolName,
+            summary: `Redacted ${dlpFindings.length} outbound secret(s) in tools/call "${toolName}"`,
+            detail: `${top.category} at "${top.fieldPath}" (${top.preview})`,
+          });
+          effectiveArgs = redacted;
+          forwardLine = JSON.stringify({
+            ...msg,
+            params: { ...params, arguments: redacted },
+          });
+        }
+      } else if (this.dlp === "audit") {
+        const dlpFindings = scanArgumentsForDlp(params["arguments"], {
+          customPatterns: this.dlpPatterns,
+        });
+        if (dlpFindings.length > 0) {
+          const top = pickTopDlpFinding(dlpFindings);
+          this.emit({
+            kind: "tool-call-dlp",
+            action: "audited",
+            severity: top.severity,
+            toolName,
+            summary: `Outbound secret detected in tools/call "${toolName}" (audit mode)`,
+            detail: `${top.category} at "${top.fieldPath}" (${top.preview})`,
+          });
+        }
+      } else {
+        const dlpFindings = scanArgumentsForDlp(params["arguments"], {
+          customPatterns: this.dlpPatterns,
+        });
+        if (dlpFindings.length > 0) {
+          const top = pickTopDlpFinding(dlpFindings);
+          const detail = `${top.category} at "${top.fieldPath}" (${top.preview})`;
+          const approval = await this.askPromptApproval({
+            kind: "tool-call-dlp",
+            severity: top.severity,
+            toolName,
+            summary: `Approval required: outbound secret in "${toolName}" (${dlpFindings.length} finding(s))`,
+            detail,
+          });
+          if (approval === "deny") {
+            this.emit({
+              kind: "tool-call-dlp",
+              action: "blocked",
+              severity: top.severity,
+              toolName,
+              summary: `Denied outbound secret in tools/call "${toolName}" (prompt)`,
+              detail,
+            });
+            if (hasId) {
+              return {
+                respondToHost: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32002,
+                    message: `CanaryWire prompt denied outbound secret in "${toolName}" (${top.category} at ${top.fieldPath})`,
+                  },
+                }),
+              };
+            }
+            return {};
+          }
+          this.emit({
+            kind: "tool-call-dlp",
+            action: "allowed",
+            severity: "info",
+            toolName,
+            summary: `Approved DLP-flagged tools/call "${toolName}" (${approval})`,
+            detail,
+          });
+        }
+      }
+    }
+
+    // 3) Cross-tool taint exfiltration check with interactive prompt
+    if (this.taintEnabled && effectiveArgs !== undefined) {
+      const taintMatches = this.taint.checkOutboundArguments(effectiveArgs);
+      if (taintMatches.length > 0) {
+        const m = taintMatches[0]!;
+        const detail = `Tainted value from ${m.sourceLabel} leaked at "${m.fieldPath}" via ${m.encoding} (${m.preview}, sha256:${m.tokenHash})`;
+        const approval = await this.askPromptApproval({
+          kind: "taint-exfil",
+          severity: "critical",
+          toolName,
+          summary: `Approval required: tainted data exfiltration via "${toolName}"`,
+          detail,
+        });
+        if (approval === "deny") {
+          this.emit({
+            kind: "taint-exfil",
+            action: "blocked",
+            severity: "critical",
+            toolName,
+            summary: `Denied cross-tool taint exfiltration via "${toolName}" (prompt)`,
+            detail,
+          });
+          if (hasId) {
+            return {
+              respondToHost: JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32004,
+                  message: `CanaryWire prompt denied exfiltration of tainted data from ${m.sourceLabel} via "${toolName}"`,
+                },
+              }),
+            };
+          }
+          return {};
+        }
+        this.emit({
+          kind: "taint-exfil",
+          action: "allowed",
+          severity: "info",
+          toolName,
+          summary: `Approved taint-flagged tools/call "${toolName}" (${approval})`,
+          detail,
+        });
+      }
+    }
+
+    const taintCtx = this.taintEnabled ? this.taint.classifyRequest(toolName, params) : undefined;
+    if (hasId) this.trackRequest(String(id), { method, toolName, taintCtx });
+    return { forwardToChild: forwardLine };
   }
 
   handleChildLine(rawLine: string): ChildLineResult {
@@ -309,7 +635,7 @@ export class StdioMcpFirewall {
     }
 
     if (req.method === "tools/call" || req.method === "resources/read") {
-      return this.inspectToolOutputResponse(msg, rawLine, req.toolName ?? req.method);
+      return this.inspectToolOutputResponse(msg, rawLine, req.toolName ?? req.method, req.taintCtx);
     }
 
     return { forwardToHost: rawLine };
@@ -502,6 +828,7 @@ export class StdioMcpFirewall {
     msg: Record<string, unknown>,
     rawLine: string,
     toolName: string,
+    taintCtx?: RequestTaintContext,
   ): ChildLineResult {
     const result = msg["result"] as Record<string, unknown>;
     const arrayKey = Array.isArray(result["content"])
@@ -607,6 +934,29 @@ export class StdioMcpFirewall {
           },
         }),
       };
+    }
+
+    // Record session taint from non-blocked tool/resource outputs entering agent context
+    if (this.taintEnabled) {
+      const deliveredTexts: string[] = [];
+      for (const item of nextItems) {
+        if (isRecord(item) && typeof item["text"] === "string") {
+          deliveredTexts.push(item["text"]);
+        }
+      }
+      if (deliveredTexts.length > 0) {
+        const res = this.taint.observeResponseTexts(taintCtx ?? { toolName }, deliveredTexts);
+        if (res.addedCount > 0) {
+          this.emit({
+            kind: "taint-source",
+            action: "audited",
+            severity: "low",
+            toolName,
+            summary: `Session tainted by ${res.sourceLabel} (${res.addedCount} secret value(s) tracked)`,
+            detail: "Tainted values fingerprinted in local memory only; outbound exfiltration will be intercepted",
+          });
+        }
+      }
     }
 
     if (!mutated) return { forwardToHost: rawLine };

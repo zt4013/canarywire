@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import type { LockedToolSnapshot } from "../core/lockfile";
+import { DaemonClient } from "../sandbox/daemon-client";
 import { StdioMcpFirewall } from "../sandbox/stdio-firewall";
 import type { WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
 import { loadLockedToolsForWrap } from "./wrap";
@@ -30,6 +32,12 @@ export interface McpProxyOptions {
   mode?: WrapMode;
   dlp?: DlpAction;
   dlpPatterns?: DlpCustomPattern[];
+  taint?: boolean;
+  daemonUrl?: string;
+  daemonToken?: string;
+  daemonStatePath?: string;
+  promptTimeoutMs?: number;
+  sessionName?: string;
   allowTools?: string[];
   denyTools?: string[];
   lockfilePath?: string;
@@ -381,7 +389,8 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
   const requestedPort = opts.port ?? DEFAULT_PORT;
   const mode: WrapMode = opts.mode ?? "block";
   const effectiveDlp: DlpAction =
-    opts.dlp ?? (mode === "block" ? "block" : mode === "sanitize" ? "redact" : "audit");
+    opts.dlp ??
+    (mode === "block" || mode === "prompt" ? "block" : mode === "sanitize" ? "redact" : "audit");
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const stderr = opts.stderr ?? process.stderr;
@@ -395,10 +404,27 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
     mkdirSync(dirname(auditLogPath), { recursive: true });
   }
 
+  const sessionId = randomUUID();
+  const sessionName = opts.sessionName ?? `proxy:${upstreamBase.host}${upstreamBase.pathname}`;
+  const daemonClient = new DaemonClient({
+    url: opts.daemonUrl,
+    token: opts.daemonToken,
+    statePath: opts.daemonStatePath,
+  });
+  let activeFirewall: StdioMcpFirewall | undefined;
+
   const events: WrapAuditEvent[] = [];
   const recordAudit = (ev: WrapAuditEvent): void => {
     events.push(ev);
     opts.onAudit?.(ev);
+    daemonClient.reportEvent({
+      sessionId,
+      sessionName,
+      transport: "http-proxy",
+      mode,
+      event: ev,
+      taint: activeFirewall?.getTaintSummary(),
+    });
     if (auditLogPath) {
       try {
         appendFileSync(auditLogPath, JSON.stringify(ev) + "\n", "utf8");
@@ -424,7 +450,28 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
     lockedTools,
     dlp: effectiveDlp,
     dlpPatterns: opts.dlpPatterns,
+    taint: opts.taint,
+    promptTimeoutMs: opts.promptTimeoutMs,
+    requestApproval:
+      mode === "prompt"
+        ? (req) =>
+            daemonClient.requestApproval({
+              sessionId,
+              sessionName,
+              transport: "http-proxy",
+              ...req,
+            })
+        : undefined,
     onAudit: recordAudit,
+  });
+  activeFirewall = firewall;
+
+  daemonClient.reportEvent({
+    sessionId,
+    sessionName,
+    transport: "http-proxy",
+    mode,
+    taint: firewall.getTaintSummary(),
   });
 
   const activeControllers = new Set<AbortController>();
@@ -708,6 +755,7 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
           service: "canarywire-proxy",
           mode,
           dlp: effectiveDlp,
+          tainted: firewall.getTaintSummary().tainted,
           upstream: redactUrl(`${upstreamBase.origin}${upstreamBase.pathname}`),
           eventsCount: events.length,
         },
@@ -762,7 +810,7 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
           const forwardedItems: unknown[] = [];
 
           for (const item of items) {
-            const inspected = firewall.handleHostLine(JSON.stringify(item));
+            const inspected = await firewall.handleHostLineAsync(JSON.stringify(item));
             if (inspected.respondToHost !== undefined) {
               try {
                 immediateResponses.push(JSON.parse(inspected.respondToHost));

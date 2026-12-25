@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import type { CanaryWireLockfile, LockedToolSnapshot } from "../core/lockfile";
 import { createEphemeralCA } from "../sandbox/ca";
+import { DaemonClient } from "../sandbox/daemon-client";
 import { startEgressTrapServer } from "../sandbox/proxy";
 import type { EgressTrapServer } from "../sandbox/proxy";
 import { installShims } from "../sandbox/shims";
@@ -22,6 +24,12 @@ export interface WrapOptions {
   serverKey?: string;
   dlp?: DlpAction;
   dlpPatterns?: DlpCustomPattern[];
+  taint?: boolean;
+  daemonUrl?: string;
+  daemonToken?: string;
+  daemonStatePath?: string;
+  promptTimeoutMs?: number;
+  sessionName?: string;
   networkGuard?: boolean;
   auditLogPath?: string;
   quiet?: boolean;
@@ -106,8 +114,27 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
   }
 
   const events: WrapAuditEvent[] = [];
+  const sessionId = randomUUID();
+  const sessionName =
+    opts.sessionName ??
+    [basename(opts.command), ...opts.args.slice(0, 2)].filter(Boolean).join(" ").slice(0, 80);
+  const daemonClient = new DaemonClient({
+    url: opts.daemonUrl,
+    token: opts.daemonToken,
+    statePath: opts.daemonStatePath,
+  });
+  let activeFirewall: StdioMcpFirewall | undefined;
+
   const recordAudit = (ev: WrapAuditEvent): void => {
     events.push(ev);
+    daemonClient.reportEvent({
+      sessionId,
+      sessionName,
+      transport: "stdio",
+      mode,
+      event: ev,
+      taint: activeFirewall?.getTaintSummary(),
+    });
     if (auditLogPath) {
       try {
         appendFileSync(auditLogPath, JSON.stringify(ev) + "\n", "utf8");
@@ -201,7 +228,29 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       lockedTools,
       dlp: opts.dlp,
       dlpPatterns: opts.dlpPatterns,
+      taint: opts.taint,
+      promptTimeoutMs: opts.promptTimeoutMs,
+      requestApproval:
+        mode === "prompt"
+          ? (req) =>
+              daemonClient.requestApproval({
+                sessionId,
+                sessionName,
+                transport: "stdio",
+                ...req,
+              })
+          : undefined,
       onAudit: recordAudit,
+    });
+    activeFirewall = firewall;
+
+    // Register session presence with daemon (best-effort)
+    daemonClient.reportEvent({
+      sessionId,
+      sessionName,
+      transport: "stdio",
+      mode,
+      taint: firewall.getTaintSummary(),
     });
 
     const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(opts.command);
@@ -222,16 +271,19 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       }
     });
 
-    // Bridge Host stdin -> Firewall -> Child stdin
+    // Bridge Host stdin -> Firewall -> Child stdin (ordered async queue for --mode prompt)
     let hostBuf = "";
-    const flushHostLine = (line: string): void => {
-      const res = firewall.handleHostLine(line);
-      if (res.respondToHost !== undefined) {
-        stdout.write(res.respondToHost + "\n");
-      }
-      if (res.forwardToChild !== undefined && !child.killed && child.stdin.writable) {
-        child.stdin.write(res.forwardToChild + "\n");
-      }
+    let hostQueue: Promise<void> = Promise.resolve();
+    const enqueueHostLine = (line: string): void => {
+      hostQueue = hostQueue.then(async () => {
+        const res = await firewall.handleHostLineAsync(line);
+        if (res.respondToHost !== undefined) {
+          stdout.write(res.respondToHost + "\n");
+        }
+        if (res.forwardToChild !== undefined && !child.killed && child.stdin.writable) {
+          child.stdin.write(res.forwardToChild + "\n");
+        }
+      });
     };
 
     const onHostData = (chunk: Buffer | string): void => {
@@ -241,21 +293,23 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
         let line = hostBuf.slice(0, nl);
         hostBuf = hostBuf.slice(nl + 1);
         if (line.endsWith("\r")) line = line.slice(0, -1);
-        flushHostLine(line);
+        enqueueHostLine(line);
         nl = hostBuf.indexOf("\n");
       }
     };
 
     const onHostEnd = (): void => {
       if (hostBuf.length > 0) {
-        flushHostLine(hostBuf.replace(/\r$/, ""));
+        enqueueHostLine(hostBuf.replace(/\r$/, ""));
         hostBuf = "";
       }
-      try {
-        child.stdin.end();
-      } catch {
-        /* ignore */
-      }
+      hostQueue = hostQueue.finally(() => {
+        try {
+          child.stdin.end();
+        } catch {
+          /* ignore */
+        }
+      });
     };
 
     stdin.on("data", onHostData);

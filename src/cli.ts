@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runInternalDemoFixture } from "./demo-fixture-runner";
+import { runDaemon } from "./commands/daemon";
 import { runDoctor, runInit, runUnwrap } from "./commands/init";
 import type { WrapLauncher } from "./commands/init";
 import { runLock } from "./commands/lock";
@@ -55,6 +56,7 @@ USAGE
   canarywire trap [--demo | -- <cmd...>]  Run an MCP server/script inside the canary egress sandbox
   canarywire wrap [options] -- <cmd...>   Transparent stdio MCP runtime firewall & egress guard
   canarywire proxy [options] <url>        Local Streamable HTTP / SSE MCP reverse proxy firewall
+  canarywire daemon [options]             Local control plane & live Web Dashboard (--mode prompt)
   canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
   canarywire verify [path] [options]      Verify against canarywire.lock.json (exit 2 on drift)
   canarywire init [path] [options]        One-command setup: wrap MCP configs + install Git pre-commit hook
@@ -100,9 +102,12 @@ WRAP OPTIONS
   --deny-tool <glob>     Block specific MCP tool names (repeatable or comma-separated)
   -f, --lockfile <file>  Enforce RFC 8785 tool schema baseline from canarywire.lock.json
   --server <key>         Server key inside lockfile (e.g. "Cursor:github")
-  --mode <mode>          Enforcement mode: block | sanitize | audit (default: block)
+  --mode <mode>          Enforcement mode: block | sanitize | audit | prompt (default: block)
   --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
   --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
+  --no-taint             Disable cross-tool session taint tracking (enabled by default)
+  --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
+  --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
   --no-network-guard     Disable egress proxy/shims (run stdio JSON-RPC firewall only)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
@@ -117,11 +122,20 @@ PROXY OPTIONS
   --deny-tool <glob>     Block specific MCP tool names (repeatable or comma-separated)
   -f, --lockfile <file>  Enforce RFC 8785 tool schema baseline from canarywire.lock.json
   --server <key>         Server key inside lockfile (e.g. "Cursor:remote-mcp")
-  --mode <mode>          Enforcement mode: block | sanitize | audit (default: block)
+  --mode <mode>          Enforcement mode: block | sanitize | audit | prompt (default: block)
   --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
   --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
+  --no-taint             Disable cross-tool session taint tracking (enabled by default)
+  --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
+  --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
+
+DAEMON OPTIONS
+  --port <n>             Local dashboard & IPC port (default: 8788)
+  --host <addr>          Local bind address (default: 127.0.0.1)
+  --audit-log <file>     Append all aggregated NDJSON events to a file
+  --quiet                Suppress stderr startup/prompt banners
 
 LOCK / VERIFY OPTIONS
   [path]                 Lock/verify a specific skill or project directory
@@ -158,6 +172,7 @@ COMMON OPTIONS
 
 const FAIL_LEVELS = new Set(["critical", "high", "medium", "low"]);
 const DLP_ACTIONS = new Set(["block", "redact", "audit", "off"]);
+const WRAP_MODES = new Set(["block", "sanitize", "audit", "prompt"]);
 
 function parseDlpPatterns(rawList: string[] | undefined): DlpCustomPattern[] {
   if (!rawList || rawList.length === 0) return [];
@@ -274,6 +289,11 @@ async function main(argv: string[]): Promise<number> {
         mode: { type: "string" },
         dlp: { type: "string" },
         "dlp-pattern": { type: "string", multiple: true },
+        taint: { type: "boolean" },
+        "no-taint": { type: "boolean" },
+        daemon: { type: "string" },
+        "daemon-token": { type: "string" },
+        "prompt-timeout": { type: "string" },
         upstream: { type: "string" },
         port: { type: "string" },
         host: { type: "string" },
@@ -321,6 +341,7 @@ async function main(argv: string[]): Promise<number> {
     command !== "trap" &&
     command !== "wrap" &&
     command !== "proxy" &&
+    command !== "daemon" &&
     command !== "lock" &&
     command !== "verify" &&
     command !== "init" &&
@@ -352,8 +373,8 @@ async function main(argv: string[]): Promise<number> {
 
   if (command === "init") {
     const wrapModeRaw = values.mode ?? "block";
-    if (wrapModeRaw !== "block" && wrapModeRaw !== "sanitize" && wrapModeRaw !== "audit") {
-      process.stderr.write("--mode must be one of: block, sanitize, audit\n");
+    if (!WRAP_MODES.has(wrapModeRaw)) {
+      process.stderr.write("--mode must be one of: block, sanitize, audit, prompt\n");
       return 64;
     }
     const launcherRaw = values.launcher ?? "canarywire";
@@ -436,14 +457,20 @@ async function main(argv: string[]): Promise<number> {
     }
 
     const wrapModeRaw = values.mode ?? "block";
-    if (wrapModeRaw !== "block" && wrapModeRaw !== "sanitize" && wrapModeRaw !== "audit") {
-      process.stderr.write("--mode must be one of: block, sanitize, audit\n");
+    if (!WRAP_MODES.has(wrapModeRaw)) {
+      process.stderr.write("--mode must be one of: block, sanitize, audit, prompt\n");
       return 64;
     }
 
     const dlpRaw = values.dlp;
     if (dlpRaw !== undefined && !DLP_ACTIONS.has(dlpRaw)) {
       process.stderr.write("--dlp must be one of: block, redact, audit, off\n");
+      return 64;
+    }
+
+    const promptTimeoutMs = values["prompt-timeout"] ? Number(values["prompt-timeout"]) : 30_000;
+    if (!Number.isFinite(promptTimeoutMs) || promptTimeoutMs <= 0) {
+      process.stderr.write("--prompt-timeout must be a positive number\n");
       return 64;
     }
 
@@ -471,6 +498,10 @@ async function main(argv: string[]): Promise<number> {
         mode: wrapModeRaw as WrapMode,
         dlp: dlpRaw as DlpAction | undefined,
         dlpPatterns,
+        taint: !values["no-taint"],
+        daemonUrl: values.daemon,
+        daemonToken: values["daemon-token"],
+        promptTimeoutMs,
         allowedDomains,
         allowTools,
         denyTools,
@@ -497,8 +528,8 @@ async function main(argv: string[]): Promise<number> {
     }
 
     const proxyModeRaw = values.mode ?? "block";
-    if (proxyModeRaw !== "block" && proxyModeRaw !== "sanitize" && proxyModeRaw !== "audit") {
-      process.stderr.write("--mode must be one of: block, sanitize, audit\n");
+    if (!WRAP_MODES.has(proxyModeRaw)) {
+      process.stderr.write("--mode must be one of: block, sanitize, audit, prompt\n");
       return 64;
     }
 
@@ -517,6 +548,12 @@ async function main(argv: string[]): Promise<number> {
     const timeoutMs = values.timeout ? Number(values.timeout) : 30_000;
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       process.stderr.write("--timeout must be a positive number\n");
+      return 64;
+    }
+
+    const promptTimeoutMs = values["prompt-timeout"] ? Number(values["prompt-timeout"]) : 30_000;
+    if (!Number.isFinite(promptTimeoutMs) || promptTimeoutMs <= 0) {
+      process.stderr.write("--prompt-timeout must be a positive number\n");
       return 64;
     }
 
@@ -548,6 +585,10 @@ async function main(argv: string[]): Promise<number> {
         mode: proxyModeRaw as WrapMode,
         dlp: dlpRaw as DlpAction | undefined,
         dlpPatterns,
+        taint: !values["no-taint"],
+        daemonUrl: values.daemon,
+        daemonToken: values["daemon-token"],
+        promptTimeoutMs,
         allowTools,
         denyTools,
         lockfilePath: values.lockfile,
@@ -558,6 +599,25 @@ async function main(argv: string[]): Promise<number> {
       });
     } catch (e) {
       process.stderr.write(`canarywire proxy: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  if (command === "daemon") {
+    const portNum = values.port !== undefined ? Number(values.port) : 8788;
+    if (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
+      process.stderr.write("--port must be an integer between 0 and 65535\n");
+      return 64;
+    }
+    try {
+      return await runDaemon({
+        host: values.host ?? "127.0.0.1",
+        port: portNum,
+        auditLogPath: values["audit-log"],
+        quiet: Boolean(values.quiet),
+      });
+    } catch (e) {
+      process.stderr.write(`canarywire daemon: ${(e as Error).message}\n`);
       return 1;
     }
   }
