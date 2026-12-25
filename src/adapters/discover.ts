@@ -195,7 +195,18 @@ export function readTextFile(path: string, maxBytes = MAX_FILE_BYTES): string | 
   const st = safeStat(path);
   if (!st || !st.isFile || st.size > maxBytes) return undefined;
   try {
-    return readFileSync(path, "utf8");
+    const buf = readFileSync(path);
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+      return buf.subarray(2).toString("utf16le");
+    }
+    if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+      const body = buf.subarray(2);
+      const evenLen = body.length - (body.length % 2);
+      const swapped = Buffer.from(body.subarray(0, evenLen));
+      swapped.swap16();
+      return swapped.toString("utf16le");
+    }
+    return buf.toString("utf8");
   } catch {
     return undefined;
   }

@@ -114,6 +114,24 @@ describe("target mode", () => {
     const report = runScan({ target: join(tmpdir(), "canarywire-does-not-exist-xyz") });
     expect(report.errors[0]?.message).toContain("does not exist");
   });
+
+  it("decodes UTF-16LE and UTF-16BE BOM text files without false hidden-unicode-control findings", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cw-utf16-"));
+    try {
+      const sample = "Clean PowerShell redirected output\r\nSecond line\r\n";
+      const leBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(sample, "utf16le")]);
+      const beBody = Buffer.from(sample, "utf16le");
+      beBody.swap16();
+      const beBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+      writeFileSync(join(dir, "ps-le.txt"), leBuf);
+      writeFileSync(join(dir, "ps-be.txt"), beBuf);
+
+      const report = runScan({ target: dir, home: dir, redact: true, noConfig: true });
+      expect(report.findings.filter((f) => f.ruleId === "hidden-unicode-control")).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("terminal safety", () => {
