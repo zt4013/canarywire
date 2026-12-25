@@ -26,6 +26,7 @@ import {
 } from "./core/policy";
 import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
+import type { OsSandboxMode } from "./sandbox/os-sandbox";
 import type { WrapMode } from "./sandbox/stdio-firewall";
 import { createDemoHome, removeDemoHome } from "./demo";
 import {
@@ -90,6 +91,8 @@ TRAP OPTIONS
   --timeout <ms>         Handshake timeout in ms (default: 4000)
   --settle <ms>          Post-handshake observation window in ms (default: 250)
   --allow-domain <host>  Allowlisted outbound domain (repeatable or comma-separated)
+  --os-sandbox <mode>    OS-level process isolation: off | auto | strict (default: off)
+  --isolate              Shorthand for \`--os-sandbox auto\` (Seatbelt / Bubblewrap / Win32 Job)
   --json                 Machine-readable JSON report
   --sarif                SARIF 2.1.0 JSON for GitHub Code Scanning (stdout, or pass -o <file>)
   --html                 Standalone dark-theme HTML forensic report (stdout, or pass -o <file>)
@@ -108,6 +111,8 @@ WRAP OPTIONS
   --no-taint             Disable cross-tool session taint tracking (enabled by default)
   --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
   --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
+  --os-sandbox <mode>    OS-level process isolation: off | auto | strict (default: off)
+  --isolate              Shorthand for \`--os-sandbox auto\` (Seatbelt / Bubblewrap / Win32 Job)
   --no-network-guard     Disable egress proxy/shims (run stdio JSON-RPC firewall only)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
@@ -177,6 +182,7 @@ COMMON OPTIONS
 const FAIL_LEVELS = new Set(["critical", "high", "medium", "low"]);
 const DLP_ACTIONS = new Set(["block", "redact", "audit", "off"]);
 const WRAP_MODES = new Set(["block", "sanitize", "audit", "prompt"]);
+const OS_SANDBOX_MODES = new Set(["off", "auto", "strict"]);
 
 function parseDlpPatterns(rawList: string[] | undefined): DlpCustomPattern[] {
   if (!rawList || rawList.length === 0) return [];
@@ -298,6 +304,8 @@ async function main(argv: string[]): Promise<number> {
         daemon: { type: "string" },
         "daemon-token": { type: "string" },
         "prompt-timeout": { type: "string" },
+        "os-sandbox": { type: "string" },
+        isolate: { type: "boolean" },
         upstream: { type: "string" },
         port: { type: "string" },
         host: { type: "string" },
@@ -482,6 +490,12 @@ async function main(argv: string[]): Promise<number> {
       return 64;
     }
 
+    const osSandboxRaw = values["os-sandbox"] ?? (values.isolate ? "auto" : "off");
+    if (!OS_SANDBOX_MODES.has(osSandboxRaw)) {
+      process.stderr.write("--os-sandbox must be one of: off, auto, strict\n");
+      return 64;
+    }
+
     let dlpPatterns: DlpCustomPattern[];
     try {
       dlpPatterns = parseDlpPatterns(values["dlp-pattern"]);
@@ -510,6 +524,7 @@ async function main(argv: string[]): Promise<number> {
         daemonUrl: values.daemon,
         daemonToken: values["daemon-token"],
         promptTimeoutMs,
+        osSandbox: osSandboxRaw as OsSandboxMode,
         allowedDomains,
         allowTools,
         denyTools,
@@ -655,6 +670,12 @@ async function main(argv: string[]): Promise<number> {
       return 64;
     }
 
+    const trapOsSandboxRaw = values["os-sandbox"] ?? (values.isolate ? "auto" : "off");
+    if (!OS_SANDBOX_MODES.has(trapOsSandboxRaw)) {
+      process.stderr.write("--os-sandbox must be one of: off, auto, strict\n");
+      return 64;
+    }
+
     try {
       const report = await runTrap({
         command: targetCmd,
@@ -664,6 +685,7 @@ async function main(argv: string[]): Promise<number> {
         settleMs,
         allowedDomains,
         probeTools: Boolean(values["probe-tools"]),
+        osSandbox: trapOsSandboxRaw as OsSandboxMode,
       });
 
       if (values.sarif) {

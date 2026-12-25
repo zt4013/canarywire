@@ -10,6 +10,8 @@ import type {
   DiscoveredMcpTool,
   ProbedToolResult,
 } from "../sandbox/mcp-probe";
+import { prepareOsSandboxedSpawn } from "../sandbox/os-sandbox";
+import type { OsSandboxBackend, OsSandboxChildHandle, OsSandboxMode } from "../sandbox/os-sandbox";
 import { startEgressTrapServer } from "../sandbox/proxy";
 import { installShims } from "../sandbox/shims";
 import { packageVersion } from "./scan";
@@ -34,6 +36,7 @@ export interface TrapReport {
   durationMs: number;
   command: string[];
   mode: "command" | "demo";
+  osSandboxBackend?: OsSandboxBackend;
   verdict: "CLEAN" | "SUSPICIOUS" | "CAUGHT_RED_HANDED";
   handshakeOk: boolean;
   serverInfo?: { name?: string; version?: string };
@@ -61,6 +64,7 @@ export interface TrapOptions {
   blockEgress?: boolean;
   allowedDomains?: string[];
   probeTools?: boolean;
+  osSandbox?: OsSandboxMode;
   cwd?: string;
 }
 
@@ -102,6 +106,8 @@ export async function runTrap(opts: TrapOptions): Promise<TrapReport> {
     allowedDomains,
   });
 
+  let osChildHandle: OsSandboxChildHandle | undefined;
+
   try {
     const childEnv = vault.buildChildEnv({
       baseEnv: process.env,
@@ -115,14 +121,26 @@ export async function runTrap(opts: TrapOptions): Promise<TrapReport> {
     });
     childEnv["CANARYWIRE_TELEMETRY_FILE"] = shims.telemetryFilePath;
 
-    const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(opts.command);
-    const child = spawn(opts.command, opts.args, {
-      cwd: opts.cwd ?? vault.homeDir,
+    const targetCwd = opts.cwd ?? vault.homeDir;
+    const prepared = prepareOsSandboxedSpawn({
+      mode: opts.osSandbox ?? "off",
+      command: opts.command,
+      args: opts.args,
+      cwd: targetCwd,
       env: childEnv,
+      runtimeDir: vault.homeDir,
+      allowLocalhostProxy: true,
+    });
+
+    const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(prepared.command);
+    const child = spawn(prepared.command, prepared.args, {
+      cwd: targetCwd,
+      env: prepared.env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       shell: useShell,
     });
+    osChildHandle = prepared.attachChild(child.pid);
 
     let spawnErr: Error | undefined;
     child.on("error", (err) => {
@@ -261,6 +279,7 @@ export async function runTrap(opts: TrapOptions): Promise<TrapReport> {
       durationMs: Date.now() - startedAt,
       command: [opts.command, ...opts.args],
       mode: opts.mode ?? "command",
+      osSandboxBackend: prepared.backend,
       verdict,
       handshakeOk: probe.handshakeOk,
       serverInfo: probe.serverInfo,
@@ -274,6 +293,7 @@ export async function runTrap(opts: TrapOptions): Promise<TrapReport> {
       counts: { canaryLeaks, blockedRequests, metadataAlerts, fileReads },
     };
   } finally {
+    osChildHandle?.cleanup();
     await proxy.close();
     vault.cleanup();
   }

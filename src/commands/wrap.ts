@@ -7,6 +7,8 @@ import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import type { CanaryWireLockfile, LockedToolSnapshot } from "../core/lockfile";
 import { createEphemeralCA } from "../sandbox/ca";
 import { DaemonClient } from "../sandbox/daemon-client";
+import { prepareOsSandboxedSpawn } from "../sandbox/os-sandbox";
+import type { OsSandboxBackend, OsSandboxChildHandle, OsSandboxMode } from "../sandbox/os-sandbox";
 import { startEgressTrapServer } from "../sandbox/proxy";
 import type { EgressTrapServer } from "../sandbox/proxy";
 import { installShims } from "../sandbox/shims";
@@ -30,6 +32,7 @@ export interface WrapOptions {
   daemonStatePath?: string;
   promptTimeoutMs?: number;
   sessionName?: string;
+  osSandbox?: OsSandboxMode;
   networkGuard?: boolean;
   auditLogPath?: string;
   quiet?: boolean;
@@ -42,6 +45,7 @@ export interface WrapOptions {
 export interface WrapResult {
   exitCode: number;
   events: WrapAuditEvent[];
+  osSandboxBackend?: OsSandboxBackend;
 }
 
 export function loadLockedToolsForWrap(
@@ -157,11 +161,15 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
   let tempRuntimeDir: string | undefined;
   let proxy: EgressTrapServer | undefined;
   let shimsHandle: ReturnType<typeof installShims> | undefined;
+  let osChildHandle: OsSandboxChildHandle | undefined;
+  const osSandboxMode: OsSandboxMode = opts.osSandbox ?? "off";
   const childEnv: NodeJS.ProcessEnv = { ...process.env };
 
   try {
-    if (networkGuard) {
+    if (networkGuard || osSandboxMode !== "off") {
       tempRuntimeDir = mkdtempSync(join(tmpdir(), "canarywire-wrap-"));
+    }
+    if (networkGuard && tempRuntimeDir) {
       const shimDir = join(tempRuntimeDir, "shims");
       mkdirSync(shimDir, { recursive: true });
 
@@ -254,14 +262,26 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       taint: firewall.getTaintSummary(),
     });
 
-    const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(opts.command);
-    const child = spawn(opts.command, opts.args, {
-      cwd: opts.cwd ?? process.cwd(),
+    const targetCwd = opts.cwd ?? process.cwd();
+    const prepared = prepareOsSandboxedSpawn({
+      mode: osSandboxMode,
+      command: opts.command,
+      args: opts.args,
+      cwd: targetCwd,
       env: childEnv,
+      runtimeDir: tempRuntimeDir,
+      allowLocalhostProxy: networkGuard,
+    });
+
+    const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(prepared.command);
+    const child = spawn(prepared.command, prepared.args, {
+      cwd: targetCwd,
+      env: prepared.env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       shell: useShell,
     });
+    osChildHandle = prepared.attachChild(child.pid);
 
     // Forward child stderr transparently
     child.stderr.on("data", (chunk: Buffer) => {
@@ -401,8 +421,9 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       }
     }
 
-    return { exitCode, events };
+    return { exitCode, events, osSandboxBackend: prepared.backend };
   } finally {
+    osChildHandle?.cleanup();
     if (proxy) {
       await proxy.close().catch(() => {});
     }

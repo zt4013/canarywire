@@ -3,6 +3,28 @@
 All notable changes to **CanaryWire** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `v1.0.0`, CanaryWire adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-25
+
+### Added
+- **Outbound Tool Argument DLP Engine (`--dlp`, `--dlp-pattern`)**:
+  - Scans `tools/call` arguments before execution in both `canarywire wrap` and `canarywire proxy` (`block | redact | audit | off`, inheriting from `--mode` by default).
+  - Detects vendor API keys (Anthropic, OpenAI, GitHub, AWS, Google, Slack, Stripe, npm, HuggingFace), PEM private keys, database connection URIs with embedded passwords, JWTs, Base64-smuggled secrets, high-entropy credential-named fields, and custom regex rules (`-32002` on block; non-mutating `[REDACTED:<TAG>]` rewriting on redact).
+- **Remote MCP Reverse Proxy Firewall (`canarywire proxy <url>`)**:
+  - Local `127.0.0.1` transparent reverse proxy for Streamable HTTP (`2025-03-26`) and Legacy HTTP+SSE (`2024-11-05`) remote MCP servers, sharing `StdioMcpFirewall` with `wrap` (single & batch JSON-RPC, `Mcp-Session-Id`, streaming SSE output sanitization, `DELETE` teardown, `/_canarywire/health`).
+  - Built-in SSRF & credential-leak protection: blocks cross-origin HTTP `3xx` redirects (`502`), blocks cross-origin SSE `event: endpoint` announcements, and rewrites same-origin SSE endpoints back through the local proxy.
+  - Pagination-aware mid-session TOFU pinning across multi-page `tools/list` (`nextCursor`) responses.
+- **Cross-Tool Session Taint Tracking (`taint.ts`, `--no-taint`)**:
+  - Fingerprints high-signal secrets entering agent context via sensitive `tools/call` or `resources/read` targets (`.env*`, `~/.ssh/*`, `id_rsa`, `~/.aws/credentials`, `.npmrc`, `.kube/config`, `*.pem`/`*.key`) strictly in local memory and intercepts subsequent outbound exfiltration across plaintext, Base64, URL, and Hex encodings (`-32004`).
+- **Local Control Daemon, Live Shield Web Dashboard & Interactive Approvals (`canarywire daemon`, `--mode prompt`)**:
+  - Zero-dependency localhost control plane (`127.0.0.1:8788`) with real-time SSE dashboard (`CANARYWIRE LIVE SHIELD`), 256-bit token auth (`~/.canarywire/daemon.json`, `0600`), Host-header DNS-rebinding defense, and Origin CSRF defense.
+  - Real-time `--mode prompt` interactive approval queue (`Allow Once`, `Allow Tool (Session)`, `Deny`) with fail-closed timeout (`--prompt-timeout`).
+- **`schemaVersion: 2` Lockfiles & Native Ed25519 Signing (`lock --sign`, `verify --public-key`)**:
+  - `canarywire lock --live` now locks `prompts/list` and `resources/list` alongside `tools/list` across both `stdio` and remote HTTP/SSE MCP servers (remaining backward-compatible with `schemaVersion: 1` lockfiles in `verify`, `wrap`, `proxy`, and `doctor`).
+  - Pure `node:crypto` Ed25519 signing and verification over RFC 8785 canonical JSON (`--sign`, `--key`, `--public-key`, `--require-signature`), blocking tampering and untrusted key substitution.
+- **OS-Native Process & Network Isolation (`--os-sandbox <off|auto|strict>`, `--isolate`)**:
+  - Defense-in-depth process wrappers for `wrap` and `trap`: macOS Seatbelt (`/usr/bin/sandbox-exec` localhost-only socket rule + real `~/.ssh`/`~/.aws` VFS deny), Linux Bubblewrap (`bwrap` read-only rootfs, `--tmpfs` credential masking, `--die-with-parent`, `--unshare-net` airgap) / `unshare`, and Windows process-tree & scratch/env containment (`taskkill /T`, isolated `TEMP`/`TMP`, and strict ambient secret scrubbing).
+  - `canarywire doctor` now inspects OS sandbox backend capabilities, `schemaVersion: 2` + Ed25519 lockfile status, and running `canarywire daemon` health.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

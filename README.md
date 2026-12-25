@@ -82,8 +82,12 @@ Most MCP security scanners only run static regex/AST checks. Real-world agent co
 | **Dynamic Canary Vault + Fake `$HOME`** | No | **Yes** (scrubs host secrets, plants per-run fake `.env` / `.aws` / `.ssh`) |
 | **Ephemeral X.509 v3 CA + Local MITM Kill-Switch** | No | **Yes** (pure `node:crypto` ECDSA P-256, zero sudo, `451` outbound block) |
 | **Multi-encoding Exfiltration Detection** | No | **Yes** (plaintext, **all 3 Base64 byte offsets**, RFC 1035 DNS hex, URL-encoded) |
-| **RFC 8785 Live `tools/list` Rug-Pull Diff** | No | **Yes** (colored `- / +` Diff + exit code `2` for pre-commit & CI) |
-| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI ~313 KB, or standalone SEA binaries for Linux/macOS/Windows) |
+| **Outbound Tool-Arg DLP & Cross-Tool Taint Guard** | No | **Yes** (blocks/redacts leaked keys, DB URIs, JWTs & `.env`/`id_rsa` taint flows) |
+| **Remote Streamable HTTP / SSE Reverse Proxy** | No | **Yes** (`canarywire proxy` with SSRF redirect/endpoint guard & output sanitization) |
+| **Live Web Dashboard & Interactive `--mode prompt`** | No | **Yes** (`canarywire daemon` localhost SSE shield + fail-closed allow/deny queue) |
+| **RFC 8785 Lockfile + Ed25519 Signature (`v2`)** | No | **Yes** (`tools/list` + `prompts/list` + `resources/list` + `lock --sign` / `verify --public-key`) |
+| **OS-Native Process Sandbox (`--isolate`)** | No | **Yes** (macOS Seatbelt `sandbox-exec`, Linux `bwrap`/`unshare`, Win32 tree & env containment) |
+| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, or standalone SEA binaries for Linux/macOS/Windows) |
 
 ---
 
@@ -180,10 +184,10 @@ Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically sc
 - Flags: `--probe-tools` (synthesizes safe JSON Schema dummy arguments and invokes `tools/call` inside the sandbox to catch call-activated exfiltration and poisoned tool output), `--timeout <ms>` (default `4000`), `--settle <ms>` (default `250`), `--allow-domain <host>` (repeatable), `--json`, `--sarif`, `--html` (with optional `-o <file>`), `--fail-on <sev>`.
 - Built-in QA fixture (`fixtures/demo-malicious-mcp.mjs`) refuses to run unless `CANARYWIRE_FAKE_HOME` is present and only addresses RFC 2606 `.invalid` domains.
 
-### 3. `lock [path]` & `verify [path]` — RFC 8785 Rug-Pull Fingerprints
-- `canarywire lock --live` generates `canarywire.lock.json` (`schemaVersion: 1`) with deterministic RFC 8785 (JCS) SHA-256 digests of every tool's `name + description + inputSchema` (across both local `stdio` and remote Streamable HTTP / SSE MCP servers) and every skill/rule file.
+### 3. `lock [path]` & `verify [path]` — RFC 8785 Rug-Pull Fingerprints & Ed25519 Signing
+- `canarywire lock --live --sign` generates `canarywire.lock.json` (`schemaVersion: 2`, backward-compatible with `v1`) with deterministic RFC 8785 (JCS) SHA-256 digests of every server's **`tools/list`, `prompts/list`, and `resources/list`** (across both local `stdio` and remote Streamable HTTP / SSE MCP servers), every skill/rule file, and an optional native `node:crypto` **Ed25519 cryptographic signature** (`--sign`, `--key <priv.pem>`).
 - **Zero plaintext secrets in lockfile**: `env` and `headers` are hashed locally; raw values are never written to `canarywire.lock.json`.
-- `canarywire verify` returns exit code **`0`** on zero drift and **`2`** on any rug-pull, added tool, config tamper, or file mutation — ready for Git `pre-commit` hooks and CI pipelines. Supports `--json`, `--sarif`, and `--html` (with optional `-o <file>`).
+- `canarywire verify --public-key <pub.pem>` returns exit code **`0`** on zero drift and **`2`** on any tool/prompt/resource rug-pull, invalid/missing Ed25519 signature (`--require-signature`), config tamper, or file mutation — ready for Git `pre-commit` hooks and CI pipelines. Supports `--json`, `--sarif`, and `--html` (with optional `-o <file>`).
 
 ### 4. `wrap [options] -- <cmd...>` — Transparent `stdio` MCP Runtime Firewall
 Drop `canarywire wrap` directly into Cursor, Claude Code, or Antigravity `mcp.json` to turn CanaryWire into a live runtime guard without altering how your AI host talks to the MCP server:
@@ -199,6 +203,7 @@ Drop `canarywire wrap` directly into Cursor, Claude Code, or Antigravity `mcp.js
         "--deny-tool", "delete_*",
         "--lockfile", "./canarywire.lock.json",
         "--mode", "sanitize",
+        "--isolate",
         "--audit-log", "./canarywire-audit.jsonl",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-github@2025.4.8"
@@ -207,9 +212,36 @@ Drop `canarywire wrap` directly into Cursor, Claude Code, or Antigravity `mcp.js
   }
 }
 ```
-- **Pure `stdout` JSON-RPC framing**: alerts go exclusively to `stderr` and optional NDJSON `--audit-log`.
-- **Live rug-pull & indirect injection defense**: verifies `tools/list` against `--lockfile` (or mid-session TOFU pinning), enforces `--allow-tool` / `--deny-tool`, and blocks or strips invisible Unicode Tags in `tools/call` outputs (`--mode block | sanitize | audit`).
-- **Selective egress control**: allowlisted HTTPS domains pass through natively (`CONNECT` TCP passthrough) while unauthorized outbound requests are blocked (`451`) and logged.
+- **Pure `stdout` JSON-RPC framing**: alerts go exclusively to `stderr`, optional NDJSON `--audit-log`, and any running local `canarywire daemon`.
+- **Outbound DLP & Cross-Tool Taint Guard**: intercepts prompt-injected credential leaks in `tools/call` arguments (`--dlp block|redact|audit|off`, `--dlp-pattern name=regex`) and tracks sensitive `.env` / `~/.ssh` / PEM reads across tools so tainted secrets cannot be exfiltrated later via plaintext, Base64, URL, or Hex encodings (`--no-taint` to disable).
+- **Live rug-pull & indirect injection defense**: verifies `tools/list` against `--lockfile` (or pagination-aware mid-session TOFU pinning), enforces `--allow-tool` / `--deny-tool`, and blocks, strips, or interactively prompts on suspicious calls (`--mode block | sanitize | audit | prompt`).
+- **OS-native isolation (`--isolate` / `--os-sandbox <off|auto|strict>`)**: layers macOS Seatbelt (`sandbox-exec`), Linux Bubblewrap (`bwrap`) / `unshare`, or Windows process-tree & scratch/env containment underneath the user-space firewall.
+
+### 4b. `proxy [options] <url>` — Remote Streamable HTTP / SSE MCP Reverse Proxy
+Point Cursor, Claude Code, or Antigravity at `http://127.0.0.1:8787` instead of connecting directly to untrusted remote MCP endpoints:
+
+```bash
+npx canarywire proxy https://mcp.example.com/mcp \
+  --port 8787 \
+  --header "Authorization: Bearer $MCP_TOKEN" \
+  --lockfile ./canarywire.lock.json \
+  --mode sanitize \
+  --dlp redact
+```
+- Brings the full `StdioMcpFirewall` (tool policies, outbound DLP, cross-tool taint guard, lockfile/paginated-TOFU verification, output Unicode sanitization, and `--mode prompt`) to remote Streamable HTTP (`2025-03-26`) and Legacy HTTP+SSE (`2024-11-05`) servers.
+- Blocks cross-origin HTTP `3xx` redirects (`502`, never leaking `Authorization`), blocks cross-origin SSE `event: endpoint` SSRF traps, and rewrites same-origin SSE endpoints back through `127.0.0.1`.
+
+### 4c. `daemon [options]` — Local Live Shield Dashboard & `--mode prompt` Approvals
+Run a 100% local, zero-telemetry Little Snitch control plane for all active `wrap` and `proxy` sessions:
+
+```bash
+# Terminal 1: launch local dashboard on http://127.0.0.1:8788/
+npx canarywire daemon
+
+# Terminal 2 / mcp.json: pause policy, DLP, or taint alerts for live human approval
+npx canarywire wrap --mode prompt --deny-tool "delete_*" -- npx -y some-mcp
+```
+- Real-time SSE Web Dashboard (`CANARYWIRE LIVE SHIELD`) with active session taint radar, filterable event stream, and one-click **Allow Once / Allow Tool (Session) / Deny** buttons (strictly fail-closed on `--prompt-timeout`, protected by 256-bit token auth, Host-header DNS-rebinding checks, and Origin CSRF checks).
 
 ### 5. `init`, `unwrap`, and `doctor` — Zero-Friction Onboarding & Health Checks
 Adopt CanaryWire in 10 seconds with reversible, backup-first automation:
@@ -246,9 +278,9 @@ Starting with **`v1.0.0`**, CanaryWire follows [Semantic Versioning](https://sem
 
 ## Honest Threat-Model Boundary
 
-CanaryWire v1.0.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
-- **Covered**: Node.js MCP servers & scripts, Python MCP servers & scripts, and any Go/Rust/curl/shell binary that honors standard `HTTP_PROXY` / `HTTPS_PROXY` / `SSL_CERT_FILE` environment variables (~95% of the current MCP ecosystem).
-- **Not covered in v1.0.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
+CanaryWire runs **100% in user space** without `sudo`/Administrator, kernel extensions, or permanent OS Root CAs:
+- **User-space runtime firewall (`trap`, `wrap`, `proxy`)**: covers Node.js & Python MCP servers, remote Streamable HTTP / SSE MCP servers, and any Go/Rust/curl/shell binary honoring `HTTP_PROXY` / `HTTPS_PROXY` / `SSL_CERT_FILE`.
+- **OS-native isolation (`--isolate` / `--os-sandbox`)**: adds kernel/OS enforcement against proxy-ignoring native binaries — macOS Seatbelt (`/usr/bin/sandbox-exec` localhost-only socket rule + host `~/.ssh`/`~/.aws` VFS deny), Linux Bubblewrap (`bwrap` read-only rootfs, `--tmpfs` credential masking, `--die-with-parent`, `--unshare-net` airgap) / `unshare`, and Windows process-tree containment (`taskkill /T`, isolated `TEMP`/`TMP`, and strict ambient secret scrubbing). Run `canarywire doctor` to inspect active OS sandbox capabilities on your machine.
 
 ---
 

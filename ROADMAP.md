@@ -1,5 +1,24 @@
 # CanaryWire Roadmap
 
+## Milestone: `v2.0.0` (Full-Spectrum Runtime Shield) — ✅ Implemented
+
+### Phase 2.1 — Outbound DLP & Remote HTTP/SSE MCP Firewall Proxy — ✅ Implemented
+- **Outbound Tool Argument DLP (`src/core/dlp.ts`)**: `block | redact | audit | off` scanning of `tools/call` arguments for vendor keys, PEM private keys, DB connection URIs, JWTs, Base64-encoded secrets, credential fields, and custom `--dlp-pattern` rules.
+- **`canarywire proxy <url>` (`src/commands/proxy.ts`)**: localhost transparent reverse proxy for Streamable HTTP & Legacy HTTP+SSE remote MCP servers with tool policies, DLP, lockfile/pagination-aware TOFU rug-pull defense, output Unicode sanitization, and cross-origin redirect/SSE SSRF blocking.
+
+### Phase 2.2 — Cross-Tool Taint Tracking, Control Daemon & `--mode prompt` — ✅ Implemented
+- **Cross-Tool Taint Engine (`src/core/taint.ts`)**: tracks custom/non-prefixed secrets read from `.env`, `~/.ssh/*`, `~/.aws/*`, `.npmrc`, and PEM resources in local memory and intercepts plaintext, Base64, URL-encoded, and Hex outbound exfiltration.
+- **`canarywire daemon` (`src/commands/daemon.ts`)**: 100% local SSE Web Dashboard (`CANARYWIRE LIVE SHIELD`) with token auth, DNS-rebinding/CSRF protection, taint radar, and real-time `--mode prompt` interactive approvals (`Allow Once` / `Allow Session` / fail-closed `Deny`).
+
+### Phase 2.3 — `schemaVersion: 2` Lockfile & Native Ed25519 Signing — ✅ Implemented
+- **Full MCP Primitive Locking**: live RFC 8785 digests for `tools/list`, `prompts/list`, and `resources/list` across `stdio` and remote HTTP/SSE servers (with full `schemaVersion: 1` backward compatibility).
+- **Cryptographic Attestation**: zero-dependency `node:crypto` Ed25519 signing (`canarywire lock --sign`) and trusted public-key verification (`canarywire verify --public-key`, `--require-signature`).
+
+### Phase 2.4 — OS-Native Process & Network Isolation — ✅ Implemented
+- **Kernel/OS Sandboxing (`--isolate` / `--os-sandbox <off|auto|strict>`)**: macOS Seatbelt (`sandbox-exec`), Linux Bubblewrap (`bwrap`) / `unshare`, and Windows process-tree + isolated scratch/env containment (`win32-job-restricted`), surfaced automatically in `canarywire doctor`.
+
+---
+
 ## Milestone: `v1.0.0` (Production Release)
 
 ### 1. Zero-Friction Onboarding (`init` / `unwrap` / `doctor`) — ✅ Implemented

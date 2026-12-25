@@ -14,6 +14,8 @@ import {
   writeBaselineFile,
 } from "../core/policy";
 import type { Severity } from "../core/types";
+import { readDaemonDescriptor } from "../sandbox/daemon-client";
+import { detectOsSandboxCapabilities } from "../sandbox/os-sandbox";
 import type { WrapMode } from "../sandbox/stdio-firewall";
 import { makeDisplay, packageVersion, runScan } from "./scan";
 
@@ -720,14 +722,16 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
         generatedAt?: string;
         servers?: Record<string, unknown>;
         files?: Record<string, unknown>;
+        signature?: { keyId?: string };
       };
       const srvCount = Object.keys(parsed.servers ?? {}).length;
       const fileCount = Object.keys(parsed.files ?? {}).length;
+      const sigTag = parsed.signature?.keyId ? `, Ed25519 signed (${parsed.signature.keyId})` : "";
       checks.push({
         id: "lockfile",
         label: "Lockfile",
-        status: parsed.schemaVersion === 1 ? "ok" : "warn",
-        summary: `${display(lockfilePath)} (${srvCount} server(s), ${fileCount} file(s))`,
+        status: parsed.schemaVersion === 1 || parsed.schemaVersion === 2 ? "ok" : "warn",
+        summary: `${display(lockfilePath)} (v${String(parsed.schemaVersion ?? "?")}, ${srvCount} server(s), ${fileCount} file(s)${sigTag})`,
         ...(parsed.generatedAt ? { detail: `Generated: ${parsed.generatedAt}` } : {}),
       });
     } catch (e) {
@@ -806,6 +810,27 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
       summary: "Skipped (current directory is not a git repository)",
     });
   }
+
+  // 7. OS-Native Sandbox Capabilities
+  const osCaps = detectOsSandboxCapabilities();
+  checks.push({
+    id: "os-sandbox",
+    label: "OS Process Sandbox",
+    status: osCaps.available ? "ok" : "info",
+    summary: osCaps.available ? `${osCaps.backend} — ${osCaps.summary}` : osCaps.summary,
+    ...(osCaps.detail ? { detail: osCaps.detail } : {}),
+  });
+
+  // 8. Local Live Shield Daemon
+  const daemonDesc = readDaemonDescriptor();
+  checks.push({
+    id: "daemon",
+    label: "Live Shield Daemon",
+    status: daemonDesc ? "ok" : "info",
+    summary: daemonDesc
+      ? `Running at ${daemonDesc.url} (PID ${daemonDesc.pid})`
+      : "Not running (start with `canarywire daemon` for live dashboard & `--mode prompt`)",
+  });
 
   const ok = !checks.some((c) => c.status === "fail");
 
