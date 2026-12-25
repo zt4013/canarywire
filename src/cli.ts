@@ -9,11 +9,13 @@ import { runInternalDemoFixture } from "./demo-fixture-runner";
 import { runDoctor, runInit, runUnwrap } from "./commands/init";
 import type { WrapLauncher } from "./commands/init";
 import { runLock } from "./commands/lock";
+import { runProxy } from "./commands/proxy";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runTrap } from "./commands/trap";
 import { runVerify } from "./commands/verify";
 import { runWallOfShame } from "./commands/wall-of-shame";
 import { runWrap } from "./commands/wrap";
+import type { DlpAction, DlpCustomPattern } from "./core/dlp";
 import {
   buildBaseline,
   DEFAULT_BASELINE_FILENAME,
@@ -52,6 +54,7 @@ USAGE
   canarywire scan [path] [options]        Audit AI clients, MCP servers, skills and rules
   canarywire trap [--demo | -- <cmd...>]  Run an MCP server/script inside the canary egress sandbox
   canarywire wrap [options] -- <cmd...>   Transparent stdio MCP runtime firewall & egress guard
+  canarywire proxy [options] <url>        Local Streamable HTTP / SSE MCP reverse proxy firewall
   canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
   canarywire verify [path] [options]      Verify against canarywire.lock.json (exit 2 on drift)
   canarywire init [path] [options]        One-command setup: wrap MCP configs + install Git pre-commit hook
@@ -98,7 +101,25 @@ WRAP OPTIONS
   -f, --lockfile <file>  Enforce RFC 8785 tool schema baseline from canarywire.lock.json
   --server <key>         Server key inside lockfile (e.g. "Cursor:github")
   --mode <mode>          Enforcement mode: block | sanitize | audit (default: block)
+  --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
+  --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
   --no-network-guard     Disable egress proxy/shims (run stdio JSON-RPC firewall only)
+  --audit-log <file>     Append structured NDJSON runtime security events to a file
+  --quiet                Suppress stderr alert banners (keep --audit-log if set)
+
+PROXY OPTIONS
+  <url> | --upstream <u> Remote MCP server URL (Streamable HTTP or Legacy HTTP+SSE)
+  --port <n>             Local listen port (default: 8787)
+  --host <addr>          Local bind address (default: 127.0.0.1)
+  --header <K: V>        Static upstream HTTP header, e.g. "Authorization: Bearer ..." (repeatable)
+  --timeout <ms>         Upstream request timeout in ms (default: 30000)
+  --allow-tool <glob>    Allowlist MCP tool names (repeatable or comma-separated)
+  --deny-tool <glob>     Block specific MCP tool names (repeatable or comma-separated)
+  -f, --lockfile <file>  Enforce RFC 8785 tool schema baseline from canarywire.lock.json
+  --server <key>         Server key inside lockfile (e.g. "Cursor:remote-mcp")
+  --mode <mode>          Enforcement mode: block | sanitize | audit (default: block)
+  --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
+  --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
 
@@ -136,6 +157,45 @@ COMMON OPTIONS
 100% local. No telemetry. Zero outbound packets in default trap mode.`;
 
 const FAIL_LEVELS = new Set(["critical", "high", "medium", "low"]);
+const DLP_ACTIONS = new Set(["block", "redact", "audit", "off"]);
+
+function parseDlpPatterns(rawList: string[] | undefined): DlpCustomPattern[] {
+  if (!rawList || rawList.length === 0) return [];
+  const patterns: DlpCustomPattern[] = [];
+  for (const item of rawList) {
+    const eq = item.indexOf("=");
+    const name = eq > 0 ? item.slice(0, eq).trim() : "Custom DLP pattern";
+    const regexStr = eq > 0 ? item.slice(eq + 1) : item;
+    if (!regexStr) {
+      throw new Error(`--dlp-pattern "${item}" has an empty regex`);
+    }
+    try {
+      new RegExp(regexStr);
+    } catch (e) {
+      throw new Error(`Invalid --dlp-pattern regex "${regexStr}": ${(e as Error).message}`);
+    }
+    patterns.push({ name: name || "Custom DLP pattern", pattern: regexStr });
+  }
+  return patterns;
+}
+
+function parseHeaderFlags(rawList: string[] | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (!rawList) return headers;
+  for (const item of rawList) {
+    const colon = item.indexOf(":");
+    if (colon <= 0) {
+      throw new Error(`Invalid --header "${item}" (expected "Name: Value")`);
+    }
+    const name = item.slice(0, colon).trim();
+    const value = item.slice(colon + 1).trim();
+    if (!name) {
+      throw new Error(`Invalid --header "${item}" (empty header name)`);
+    }
+    headers[name] = value;
+  }
+  return headers;
+}
 
 function writeOrPrint(content: string, outFile: string | undefined, label: string, ensureTrailingNewline = true): void {
   const payload = ensureTrailingNewline && !content.endsWith("\n") ? content + "\n" : content;
@@ -212,6 +272,12 @@ async function main(argv: string[]): Promise<number> {
         "deny-tool": { type: "string", multiple: true },
         server: { type: "string" },
         mode: { type: "string" },
+        dlp: { type: "string" },
+        "dlp-pattern": { type: "string", multiple: true },
+        upstream: { type: "string" },
+        port: { type: "string" },
+        host: { type: "string" },
+        header: { type: "string", multiple: true },
         "no-network-guard": { type: "boolean" },
         "audit-log": { type: "string" },
         quiet: { type: "boolean" },
@@ -254,6 +320,7 @@ async function main(argv: string[]): Promise<number> {
     command !== "scan" &&
     command !== "trap" &&
     command !== "wrap" &&
+    command !== "proxy" &&
     command !== "lock" &&
     command !== "verify" &&
     command !== "init" &&
@@ -374,6 +441,20 @@ async function main(argv: string[]): Promise<number> {
       return 64;
     }
 
+    const dlpRaw = values.dlp;
+    if (dlpRaw !== undefined && !DLP_ACTIONS.has(dlpRaw)) {
+      process.stderr.write("--dlp must be one of: block, redact, audit, off\n");
+      return 64;
+    }
+
+    let dlpPatterns: DlpCustomPattern[];
+    try {
+      dlpPatterns = parseDlpPatterns(values["dlp-pattern"]);
+    } catch (e) {
+      process.stderr.write(`${(e as Error).message}\n`);
+      return 64;
+    }
+
     const allowTools = (values["allow-tool"] ?? [])
       .flatMap((t) => t.split(","))
       .map((s) => s.trim())
@@ -388,6 +469,8 @@ async function main(argv: string[]): Promise<number> {
         command: cmdTokens[0]!,
         args: cmdTokens.slice(1),
         mode: wrapModeRaw as WrapMode,
+        dlp: dlpRaw as DlpAction | undefined,
+        dlpPatterns,
         allowedDomains,
         allowTools,
         denyTools,
@@ -400,6 +483,81 @@ async function main(argv: string[]): Promise<number> {
       return res.exitCode;
     } catch (e) {
       process.stderr.write(`canarywire wrap: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  if (command === "proxy") {
+    const upstreamUrl = values.upstream ?? positionals[1];
+    if (!upstreamUrl) {
+      process.stderr.write(
+        "canarywire proxy requires an upstream URL (e.g. `canarywire proxy https://mcp.example.com/mcp --port 8787`).\n",
+      );
+      return 64;
+    }
+
+    const proxyModeRaw = values.mode ?? "block";
+    if (proxyModeRaw !== "block" && proxyModeRaw !== "sanitize" && proxyModeRaw !== "audit") {
+      process.stderr.write("--mode must be one of: block, sanitize, audit\n");
+      return 64;
+    }
+
+    const dlpRaw = values.dlp;
+    if (dlpRaw !== undefined && !DLP_ACTIONS.has(dlpRaw)) {
+      process.stderr.write("--dlp must be one of: block, redact, audit, off\n");
+      return 64;
+    }
+
+    const portNum = values.port !== undefined ? Number(values.port) : 8787;
+    if (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
+      process.stderr.write("--port must be an integer between 0 and 65535\n");
+      return 64;
+    }
+
+    const timeoutMs = values.timeout ? Number(values.timeout) : 30_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      process.stderr.write("--timeout must be a positive number\n");
+      return 64;
+    }
+
+    let dlpPatterns: DlpCustomPattern[];
+    let headers: Record<string, string>;
+    try {
+      dlpPatterns = parseDlpPatterns(values["dlp-pattern"]);
+      headers = parseHeaderFlags(values.header);
+    } catch (e) {
+      process.stderr.write(`${(e as Error).message}\n`);
+      return 64;
+    }
+
+    const allowTools = (values["allow-tool"] ?? [])
+      .flatMap((t) => t.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const denyTools = (values["deny-tool"] ?? [])
+      .flatMap((t) => t.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    try {
+      return await runProxy({
+        upstreamUrl,
+        host: values.host ?? "127.0.0.1",
+        port: portNum,
+        headers,
+        mode: proxyModeRaw as WrapMode,
+        dlp: dlpRaw as DlpAction | undefined,
+        dlpPatterns,
+        allowTools,
+        denyTools,
+        lockfilePath: values.lockfile,
+        serverKey: values.server,
+        timeoutMs,
+        auditLogPath: values["audit-log"],
+        quiet: Boolean(values.quiet),
+      });
+    } catch (e) {
+      process.stderr.write(`canarywire proxy: ${(e as Error).message}\n`);
       return 1;
     }
   }

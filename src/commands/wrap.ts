@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import type { CanaryWireLockfile, LockedToolSnapshot } from "../core/lockfile";
 import { createEphemeralCA } from "../sandbox/ca";
 import { startEgressTrapServer } from "../sandbox/proxy";
@@ -19,6 +20,8 @@ export interface WrapOptions {
   denyTools?: string[];
   lockfilePath?: string;
   serverKey?: string;
+  dlp?: DlpAction;
+  dlpPatterns?: DlpCustomPattern[];
   networkGuard?: boolean;
   auditLogPath?: string;
   quiet?: boolean;
@@ -196,6 +199,8 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       allowTools: opts.allowTools,
       denyTools: opts.denyTools,
       lockedTools,
+      dlp: opts.dlp,
+      dlpPatterns: opts.dlpPatterns,
       onAudit: recordAudit,
     });
 

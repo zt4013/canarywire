@@ -1,20 +1,25 @@
 import { canonicalHash } from "../core/canonical";
+import { redactArgumentsForDlp, scanArgumentsForDlp } from "../core/dlp";
+import type { DlpAction, DlpCustomPattern, DlpFinding } from "../core/dlp";
 import { scanInjection } from "../core/injection";
 import { buildToolSnapshot } from "../core/lockfile";
 import type { LockedToolSnapshot } from "../core/lockfile";
 import { matchGlob } from "../core/policy";
+import { SEVERITY_ORDER } from "../core/types";
 import type { Severity } from "../core/types";
 import { scanUnicode, stripInvisibleUnicode } from "../core/unicode";
 import { inspectLiveTools } from "./mcp-probe";
 import type { DiscoveredMcpTool } from "./mcp-probe";
 
 /**
- * Bidirectional `stdio` JSON-RPC 2.0 runtime firewall for `canarywire wrap`.
+ * Bidirectional JSON-RPC 2.0 runtime firewall shared by `canarywire wrap`
+ * (stdio) and `canarywire proxy` (Streamable HTTP / Legacy SSE).
  *
  * Inspects live MCP frames passing between an AI Host (Cursor, Claude Code,
- * Antigravity, etc.) and a wrapped MCP server child process:
- * - Enforces `--allow-tool` / `--deny-tool` call policies before child execution.
- * - Verifies `tools/list` against an RFC 8785 lockfile or mid-session TOFU pin.
+ * Antigravity, etc.) and an MCP server:
+ * - Enforces `--allow-tool` / `--deny-tool` call policies before execution.
+ * - Runs outbound argument DLP to block or redact secrets/credentials in `tools/call`.
+ * - Verifies `tools/list` against an RFC 8785 lockfile or pagination-aware mid-session TOFU pin.
  * - Detects and blocks or sanitizes hidden Unicode Tags & indirect prompt
  *   injection in both tool metadata and `tools/call` / `resources/read` outputs.
  */
@@ -23,7 +28,14 @@ export type WrapMode = "block" | "sanitize" | "audit";
 
 export interface WrapAuditEvent {
   ts: string;
-  kind: "tool-call-policy" | "tools-list-rugpull" | "tools-list-poison" | "tool-output-poison" | "egress";
+  kind:
+    | "tool-call-policy"
+    | "tool-call-dlp"
+    | "tools-list-rugpull"
+    | "tools-list-poison"
+    | "tool-output-poison"
+    | "egress"
+    | "ssrf-blocked";
   action: "blocked" | "sanitized" | "audited" | "allowed";
   severity: Severity;
   summary: string;
@@ -37,6 +49,8 @@ export interface StdioFirewallOptions {
   allowTools?: string[];
   denyTools?: string[];
   lockedTools?: Record<string, LockedToolSnapshot>;
+  dlp?: DlpAction;
+  dlpPatterns?: DlpCustomPattern[];
   onAudit?: (event: WrapAuditEvent) => void;
 }
 
@@ -52,6 +66,7 @@ export interface ChildLineResult {
 interface InFlightRequest {
   method: string;
   toolName?: string;
+  cursor?: string;
 }
 
 const MAX_INFLIGHT = 2048;
@@ -60,21 +75,39 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function pickTopDlpFinding(findings: DlpFinding[]): DlpFinding {
+  let top = findings[0]!;
+  for (let i = 1; i < findings.length; i++) {
+    const f = findings[i]!;
+    if (SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[top.severity]) {
+      top = f;
+    }
+  }
+  return top;
+}
+
 export class StdioMcpFirewall {
   private readonly mode: WrapMode;
   private readonly allowTools: string[];
   private readonly denyTools: string[];
   private readonly lockedTools?: Record<string, LockedToolSnapshot>;
+  private readonly dlp: DlpAction;
+  private readonly dlpPatterns?: DlpCustomPattern[];
   private readonly onAudit?: (event: WrapAuditEvent) => void;
 
   private readonly inFlight = new Map<string, InFlightRequest>();
   private tofuTools?: Record<string, LockedToolSnapshot>;
+  private tofuPending?: Record<string, LockedToolSnapshot>;
 
   constructor(opts: StdioFirewallOptions) {
     this.mode = opts.mode;
     this.allowTools = (opts.allowTools ?? []).map((s) => s.trim()).filter(Boolean);
     this.denyTools = (opts.denyTools ?? []).map((s) => s.trim()).filter(Boolean);
     this.lockedTools = opts.lockedTools;
+    this.dlp =
+      opts.dlp ??
+      (opts.mode === "block" ? "block" : opts.mode === "sanitize" ? "redact" : "audit");
+    this.dlpPatterns = opts.dlpPatterns;
     this.onAudit = opts.onAudit;
   }
 
@@ -154,7 +187,87 @@ export class StdioMcpFirewall {
         }
       }
 
+      // Outbound argument DLP inspection
+      if (this.dlp !== "off" && params && params["arguments"] !== undefined) {
+        if (this.dlp === "block") {
+          const dlpFindings = scanArgumentsForDlp(params["arguments"], {
+            customPatterns: this.dlpPatterns,
+          });
+          if (dlpFindings.length > 0) {
+            const top = pickTopDlpFinding(dlpFindings);
+            this.emit({
+              kind: "tool-call-dlp",
+              action: "blocked",
+              severity: top.severity,
+              toolName,
+              summary: `Blocked outbound secret in tools/call "${toolName}" (${dlpFindings.length} finding(s))`,
+              detail: `${top.category} at "${top.fieldPath}" (${top.preview})`,
+            });
+            if (hasId) {
+              return {
+                respondToHost: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32002,
+                    message: `CanaryWire DLP blocked outbound secret in "${toolName}" (${top.category} at ${top.fieldPath})`,
+                  },
+                }),
+              };
+            }
+            return {};
+          }
+        } else if (this.dlp === "redact") {
+          const { redacted, findings: dlpFindings } = redactArgumentsForDlp(params["arguments"], {
+            customPatterns: this.dlpPatterns,
+          });
+          if (dlpFindings.length > 0) {
+            const top = pickTopDlpFinding(dlpFindings);
+            this.emit({
+              kind: "tool-call-dlp",
+              action: "sanitized",
+              severity: top.severity,
+              toolName,
+              summary: `Redacted ${dlpFindings.length} outbound secret(s) in tools/call "${toolName}"`,
+              detail: `${top.category} at "${top.fieldPath}" (${top.preview})`,
+            });
+            if (hasId) this.trackRequest(String(id), { method, toolName });
+            return {
+              forwardToChild: JSON.stringify({
+                ...msg,
+                params: { ...params, arguments: redacted },
+              }),
+            };
+          }
+        } else if (this.dlp === "audit") {
+          const dlpFindings = scanArgumentsForDlp(params["arguments"], {
+            customPatterns: this.dlpPatterns,
+          });
+          if (dlpFindings.length > 0) {
+            const top = pickTopDlpFinding(dlpFindings);
+            this.emit({
+              kind: "tool-call-dlp",
+              action: "audited",
+              severity: top.severity,
+              toolName,
+              summary: `Outbound secret detected in tools/call "${toolName}" (audit mode)`,
+              detail: `${top.category} at "${top.fieldPath}" (${top.preview})`,
+            });
+          }
+        }
+      }
+
       if (hasId) this.trackRequest(String(id), { method, toolName });
+      return { forwardToChild: rawLine };
+    }
+
+    if (method === "tools/list" && hasId) {
+      const params = isRecord(msg["params"]) ? msg["params"] : undefined;
+      const cursor =
+        typeof params?.["cursor"] === "string" && params["cursor"].length > 0
+          ? params["cursor"]
+          : undefined;
+      this.trackRequest(String(id), { method, cursor });
       return { forwardToChild: rawLine };
     }
 
@@ -192,7 +305,7 @@ export class StdioMcpFirewall {
     }
 
     if (req.method === "tools/list") {
-      return this.inspectToolsListResponse(msg, rawLine);
+      return this.inspectToolsListResponse(msg, rawLine, req.cursor);
     }
 
     if (req.method === "tools/call" || req.method === "resources/read") {
@@ -210,10 +323,21 @@ export class StdioMcpFirewall {
     this.inFlight.set(idKey, req);
   }
 
-  private inspectToolsListResponse(msg: Record<string, unknown>, rawLine: string): ChildLineResult {
+  private inspectToolsListResponse(
+    msg: Record<string, unknown>,
+    rawLine: string,
+    requestCursor?: string,
+  ): ChildLineResult {
     const result = msg["result"] as Record<string, unknown>;
     const rawTools = result["tools"];
     if (!Array.isArray(rawTools)) return { forwardToHost: rawLine };
+
+    // If a fresh unpaginated tools/list arrives after an incomplete paginated TOFU scan,
+    // finalize the prior TOFU baseline so a fake nextCursor can never bypass pinning.
+    if (!this.lockedTools && !this.tofuTools && this.tofuPending && !requestCursor) {
+      this.tofuTools = this.tofuPending;
+      this.tofuPending = undefined;
+    }
 
     const baseline = this.lockedTools ?? this.tofuTools;
     const baselineLabel = this.lockedTools ? "lockfile" : "session TOFU pin";
@@ -245,6 +369,18 @@ export class StdioMcpFirewall {
           const curSchemaHash = canonicalHash(inputSchema ?? null);
           if (curSchemaHash !== prev.schemaHash) {
             driftReason = `Tool "${name}" inputSchema hash drifted from ${baselineLabel}`;
+            driftSeverity = "high";
+          }
+        }
+      } else if (!this.lockedTools && this.tofuPending?.[name]) {
+        // Even within multi-page TOFU discovery, a previously seen tool name must not mutate
+        const prev = this.tofuPending[name]!;
+        if (description !== prev.description) {
+          driftReason = `Tool "${name}" description mutated across paginated tools/list pages`;
+        } else {
+          const curSchemaHash = canonicalHash(inputSchema ?? null);
+          if (curSchemaHash !== prev.schemaHash) {
+            driftReason = `Tool "${name}" inputSchema hash mutated across paginated tools/list pages`;
             driftSeverity = "high";
           }
         }
@@ -336,13 +472,21 @@ export class StdioMcpFirewall {
       tofuBatch.push(discovered);
     }
 
-    // Record mid-session TOFU pin on the first tools/list when no static lockfile is active
+    // Record pagination-aware mid-session TOFU pin when no static lockfile is active
     if (!this.lockedTools && !this.tofuTools) {
-      const pin: Record<string, LockedToolSnapshot> = {};
+      const pin: Record<string, LockedToolSnapshot> = this.tofuPending ?? {};
       for (const t of tofuBatch) {
-        pin[t.name] = buildToolSnapshot(t);
+        if (!pin[t.name]) {
+          pin[t.name] = buildToolSnapshot(t);
+        }
       }
-      this.tofuTools = pin;
+      const hasNextCursor = typeof result["nextCursor"] === "string" && result["nextCursor"].length > 0;
+      if (hasNextCursor) {
+        this.tofuPending = pin;
+      } else {
+        this.tofuTools = pin;
+        this.tofuPending = undefined;
+      }
     }
 
     if (!mutated) return { forwardToHost: rawLine };
