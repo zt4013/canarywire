@@ -40,3 +40,6 @@ jobs:
 
       - name: Smoke test trap --demo
         run: node dist/cli.js trap --demo --ascii
+
+      - name: Smoke test scan --wall-of-shame
+        run: node dist/cli.js scan --wall-of-shame --limit 5 --ascii

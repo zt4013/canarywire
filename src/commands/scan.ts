@@ -52,8 +52,13 @@ export function resolveScanBaseDir(target: string | undefined, cwd: string): str
   }
 }
 
+declare const __CANARYWIRE_VERSION__: string | undefined;
+
 /** Walk up from this module until we find our own package.json. */
 export function packageVersion(): string {
+  if (typeof __CANARYWIRE_VERSION__ === "string" && __CANARYWIRE_VERSION__.length > 0) {
+    return __CANARYWIRE_VERSION__;
+  }
   try {
     let dir = dirname(fileURLToPath(import.meta.url));
     for (let i = 0; i < 5; i++) {

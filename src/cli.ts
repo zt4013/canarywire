@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { runInternalDemoFixture } from "./demo-fixture-runner";
 import { runLock } from "./commands/lock";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runTrap } from "./commands/trap";
@@ -122,6 +124,16 @@ function writeOrPrint(content: string, outFile: string | undefined, label: strin
   }
 }
 
+function isSeaBinary(): boolean {
+  try {
+    const req = createRequire(typeof __filename === "string" ? __filename : import.meta.url);
+    const sea = req("node:sea") as { isSea?: () => boolean };
+    return Boolean(sea.isSea?.());
+  } catch {
+    return false;
+  }
+}
+
 function resolveDemoFixture(): string {
   let dir = dirname(fileURLToPath(import.meta.url));
   for (let i = 0; i < 5; i++) {
@@ -133,6 +145,14 @@ function resolveDemoFixture(): string {
 }
 
 async function main(argv: string[]): Promise<number> {
+  if (argv[0] === "--__internal-demo-fixture") {
+    runInternalDemoFixture();
+    await new Promise(() => {
+      /* stay alive until parent trap terminates stdin/process */
+    });
+    return 0;
+  }
+
   const dashDash = argv.indexOf("--");
   const ownArgv = dashDash >= 0 ? argv.slice(0, dashDash) : argv;
   const passthrough = dashDash >= 0 ? argv.slice(dashDash + 1) : [];
@@ -274,7 +294,7 @@ async function main(argv: string[]): Promise<number> {
     if (values.demo) {
       mode = "demo";
       targetCmd = process.execPath;
-      targetArgs = [resolveDemoFixture()];
+      targetArgs = isSeaBinary() ? ["--__internal-demo-fixture"] : [resolveDemoFixture()];
     } else if (cmdTokens.length > 0) {
       targetCmd = cmdTokens[0]!;
       targetArgs = cmdTokens.slice(1);

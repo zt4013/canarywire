@@ -330,6 +330,7 @@ export function createCanaryVault(caCertPem: string): CanaryVault {
     // User-space runtime shims for Node.js and Python (catches proxy-bypass, raw sockets, DNS & file reads).
     const preloadFwd = opts.nodePreloadPath.replace(/\\/g, "/");
     env["NODE_OPTIONS"] = `--require "${preloadFwd}"`;
+    env["CANARYWIRE_NODE_PRELOAD"] = preloadFwd;
     env["PYTHONPATH"] = shimDir;
 
     env["CANARYWIRE_FAKE_HOME"] = homeDir;

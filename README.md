@@ -47,6 +47,28 @@ npx canarywire lock --live
 npx canarywire verify
 ```
 
+### Standalone Binaries (Linux · macOS · Windows — no Node.js required)
+
+Prebuilt Node.js SEA single-file executables and `SHA256SUMS.txt` are attached to every GitHub Release (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`):
+
+```bash
+# macOS (Apple Silicon) / Linux (x64) — swap archive name for your platform
+curl -fsSL -O https://github.com/zt4013/canarywire/releases/latest/download/canarywire-darwin-arm64.tar.gz
+curl -fsSL -O https://github.com/zt4013/canarywire/releases/latest/download/SHA256SUMS.txt
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf canarywire-darwin-arm64.tar.gz
+./canarywire --version
+```
+
+```powershell
+# Windows (x64 PowerShell)
+Invoke-WebRequest -Uri https://github.com/zt4013/canarywire/releases/latest/download/canarywire-win32-x64.zip -OutFile canarywire-win32-x64.zip
+Expand-Archive canarywire-win32-x64.zip -DestinationPath .\canarywire-bin -Force
+.\canarywire-bin\canarywire.exe --version
+```
+
+*(A multi-platform Homebrew Formula template is also included at [`Formula/canarywire.rb`](Formula/canarywire.rb).)*
+
 ---
 
 ## Why CanaryWire?
@@ -61,7 +83,7 @@ Most MCP security scanners only run static regex/AST checks. Real-world agent co
 | **Ephemeral X.509 v3 CA + Local MITM Kill-Switch** | No | **Yes** (pure `node:crypto` ECDSA P-256, zero sudo, `451` outbound block) |
 | **Multi-encoding Exfiltration Detection** | No | **Yes** (plaintext, **all 3 Base64 byte offsets**, RFC 1035 DNS hex, URL-encoded) |
 | **RFC 8785 Live `tools/list` Rug-Pull Diff** | No | **Yes** (colored `- / +` Diff + exit code `2` for pre-commit & CI) |
-| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, ~196 KB) |
+| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI ~267 KB, or standalone SEA binaries for Linux/macOS/Windows) |
 
 ---
 
@@ -141,11 +163,11 @@ Detects 12 high-signal risk classes with near-zero false positives:
   npx canarywire scan --wall-of-shame --branch main --json
   ```
 
-### 1b. Official GitHub Action (`zt4013/canarywire@v0.6.0`)
+### 1b. Official GitHub Action (`zt4013/canarywire@v0.7.0`)
 Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:` and `baseline:` inputs):
 
 ```yaml
-- uses: zt4013/canarywire@v0.6.0
+- uses: zt4013/canarywire@v0.7.0
   with:
     path: "."
     fail-on: "high"
@@ -192,9 +214,9 @@ Drop `canarywire wrap` directly into Cursor, Claude Code, or Antigravity `mcp.js
 
 ## Honest Threat-Model Boundary
 
-CanaryWire v0.6.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
+CanaryWire v0.7.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
 - **Covered**: Node.js MCP servers & scripts, Python MCP servers & scripts, and any Go/Rust/curl/shell binary that honors standard `HTTP_PROXY` / `HTTPS_PROXY` / `SSL_CERT_FILE` environment variables (~95% of the current MCP ecosystem).
-- **Not covered in v0.6.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
+- **Not covered in v0.7.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
 
 ---
 
