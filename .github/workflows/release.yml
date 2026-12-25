@@ -31,7 +31,7 @@ jobs:
             archive: canarywire-linux-arm64.tar.gz
             ext: ""
           - target: darwin-arm64
-            os: macos-14
+            os: macos-latest
             archive: canarywire-darwin-arm64.tar.gz
             ext: ""
           - target: darwin-x64
