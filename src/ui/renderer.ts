@@ -190,20 +190,37 @@ export function renderLockReport(result: LockResult, opts: Pick<RenderOptions, "
 
   const lines: string[] = [];
   lines.push(rule(g.tl, g.tr));
-  lines.push(line(paint("CANARYWIRE LOCK", ANSI.bold) + paint("  RFC 8785 Baseline Snapshot", ANSI.dim)));
-  lines.push(rule(g.ml, g.mr));
-  const modeLabel = result.lockfile.live ? "static + live MCP tools/list" : "static config & files";
-  lines.push(line(`Mode      ${paint(modeLabel, ANSI.cyan)}  ${paint(`(${result.durationMs} ms)`, ANSI.dim)}`));
   lines.push(
     line(
-      `Locked: ${result.counts.servers} server(s) (${result.counts.liveProbedServers} live, ${result.counts.tools} tool(s)) · ${result.counts.files} file(s)`,
+      paint("CANARYWIRE LOCK", ANSI.bold) +
+        paint(`  RFC 8785 Baseline Snapshot (v${result.lockfile.schemaVersion})`, ANSI.dim),
     ),
   );
+  lines.push(rule(g.ml, g.mr));
+  const modeLabel = result.lockfile.live ? "static + live MCP tools/prompts/resources" : "static config & files";
+  lines.push(line(`Mode      ${paint(modeLabel, ANSI.cyan)}  ${paint(`(${result.durationMs} ms)`, ANSI.dim)}`));
+  const extraLive =
+    result.counts.prompts > 0 || result.counts.resources > 0
+      ? `, ${result.counts.prompts} prompt(s), ${result.counts.resources} resource(s)`
+      : "";
+  lines.push(
+    line(
+      `Locked: ${result.counts.servers} server(s) (${result.counts.liveProbedServers} live, ${result.counts.tools} tool(s)${extraLive}) · ${result.counts.files} file(s)`,
+    ),
+  );
+  if (result.signed && result.signatureKeyId) {
+    lines.push(
+      line(`Signature ${paint(`Ed25519 SIGNED (keyId: ${result.signatureKeyId})`, ANSI.green + ANSI.bold)}`),
+    );
+  }
   lines.push(rule(g.bl, g.br));
   lines.push("");
 
   if (result.written) {
     lines.push(`${paint("Wrote lockfile:", ANSI.green + ANSI.bold)} ${sanitizeForTerminal(result.outputPath)}`);
+  }
+  if (result.signed && result.publicKeyPath) {
+    lines.push(`${paint("Public key:", ANSI.cyan + ANSI.bold)} ${sanitizeForTerminal(result.publicKeyPath)}`);
   }
 
   if (result.warnings.length > 0) {
@@ -243,11 +260,24 @@ export function renderVerifyReport(report: VerifyReport, opts: Pick<RenderOption
   lines.push(line(paint("CANARYWIRE VERIFY", ANSI.bold) + paint("  Rug-Pull & Integrity Gate", ANSI.dim)));
   lines.push(rule(g.ml, g.mr));
   lines.push(line(`Status    ${badge}  ${paint(`(${report.durationMs} ms)`, ANSI.dim)}`));
+  const checkedPrompts = report.counts.checkedPrompts ?? 0;
+  const checkedResources = report.counts.checkedResources ?? 0;
+  const extraChecked =
+    checkedPrompts > 0 || checkedResources > 0
+      ? ` · ${checkedPrompts} prompt(s) · ${checkedResources} resource(s)`
+      : "";
   lines.push(
     line(
-      `Checked: ${report.counts.checkedServers} server(s) · ${report.counts.checkedTools} live tool(s) · ${report.counts.checkedFiles} file(s)`,
+      `Checked: ${report.counts.checkedServers} server(s) · ${report.counts.checkedTools} live tool(s)${extraChecked} · ${report.counts.checkedFiles} file(s)`,
     ),
   );
+  if (report.signatureStatus === "valid" && report.signatureKeyId) {
+    lines.push(
+      line(`Signature ${paint(`Ed25519 VALID (keyId: ${report.signatureKeyId})`, ANSI.green + ANSI.bold)}`),
+    );
+  } else if (report.signatureStatus === "invalid") {
+    lines.push(line(`Signature ${paint("Ed25519 INVALID", ANSI.red + ANSI.bold)}`));
+  }
   if (!report.ok) {
     const c = report.severityCounts;
     lines.push(

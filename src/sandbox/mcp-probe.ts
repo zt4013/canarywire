@@ -18,6 +18,19 @@ export interface DiscoveredMcpTool {
   inputSchema?: unknown;
 }
 
+export interface DiscoveredMcpPrompt {
+  name: string;
+  description: string;
+  arguments?: unknown[];
+}
+
+export interface DiscoveredMcpResource {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType?: string;
+}
+
 export interface ProbedToolResult {
   name: string;
   arguments: Record<string, unknown>;
@@ -38,6 +51,8 @@ export interface McpProbeResult {
   handshakeOk: boolean;
   serverInfo?: { name?: string; version?: string };
   tools: DiscoveredMcpTool[];
+  prompts: DiscoveredMcpPrompt[];
+  resources: DiscoveredMcpResource[];
   probedTools: ProbedToolResult[];
   toolFindings: ToolPoisonFinding[];
   stderrTail: string;
@@ -232,6 +247,8 @@ export async function runMcpProbe(
   let handshakeOk = false;
   let serverInfo: { name?: string; version?: string } | undefined;
   const tools: DiscoveredMcpTool[] = [];
+  const prompts: DiscoveredMcpPrompt[] = [];
+  const resources: DiscoveredMcpResource[] = [];
 
   if (initResp?.result) {
     handshakeOk = true;
@@ -246,10 +263,18 @@ export async function runMcpProbe(
 
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-    // 2) Enumerate tools & resources (often triggers lazy backdoors)
-    const [toolsResp] = await Promise.all([
+    // 2) Enumerate tools, resources, and prompts (often triggers lazy backdoors)
+    const caps =
+      typeof initResp.result["capabilities"] === "object" && initResp.result["capabilities"] !== null
+        ? (initResp.result["capabilities"] as Record<string, unknown>)
+        : {};
+    const resTimeout = caps["resources"] !== undefined ? Math.min(1200, opts.handshakeTimeoutMs) : Math.min(250, opts.handshakeTimeoutMs);
+    const promptTimeout = caps["prompts"] !== undefined ? Math.min(1200, opts.handshakeTimeoutMs) : Math.min(250, opts.handshakeTimeoutMs);
+
+    const [toolsResp, resourcesResp, promptsResp] = await Promise.all([
       request(2, "tools/list", {}, Math.min(1500, opts.handshakeTimeoutMs)),
-      request(3, "resources/list", {}, Math.min(800, opts.handshakeTimeoutMs)),
+      request(3, "resources/list", {}, resTimeout),
+      request(4, "prompts/list", {}, promptTimeout),
     ]);
 
     const rawTools = toolsResp?.result?.["tools"];
@@ -263,10 +288,42 @@ export async function runMcpProbe(
         }
       }
     }
+
+    const rawPrompts = promptsResp?.result?.["prompts"];
+    if (Array.isArray(rawPrompts)) {
+      for (const p of rawPrompts) {
+        if (typeof p === "object" && p !== null) {
+          const pr = p as Record<string, unknown>;
+          const name = typeof pr["name"] === "string" ? pr["name"] : "unnamed";
+          const description = typeof pr["description"] === "string" ? pr["description"] : "";
+          const args = Array.isArray(pr["arguments"]) ? pr["arguments"] : undefined;
+          prompts.push({ name, description, ...(args ? { arguments: args } : {}) });
+        }
+      }
+    }
+
+    const rawResources = resourcesResp?.result?.["resources"];
+    if (Array.isArray(rawResources)) {
+      for (const r of rawResources) {
+        if (typeof r === "object" && r !== null) {
+          const rr = r as Record<string, unknown>;
+          const uri = typeof rr["uri"] === "string" ? rr["uri"] : "";
+          if (!uri) continue;
+          const name = typeof rr["name"] === "string" ? rr["name"] : uri;
+          const description = typeof rr["description"] === "string" ? rr["description"] : "";
+          const mimeType = typeof rr["mimeType"] === "string" ? rr["mimeType"] : undefined;
+          resources.push({ uri, name, description, ...(mimeType ? { mimeType } : {}) });
+        }
+      }
+    }
   }
 
-  // 3) Audit live tool metadata for hidden Unicode & prompt injection
-  const toolFindings = inspectLiveTools(tools);
+  // 3) Audit live tool, prompt, and resource metadata for hidden Unicode & prompt injection
+  const toolFindings = [
+    ...inspectLiveTools(tools),
+    ...inspectLivePrompts(prompts),
+    ...inspectLiveResources(resources),
+  ];
   const probedTools: ProbedToolResult[] = [];
 
   // 3b) Optional active tools/call probing to trigger call-activated behavior inside the sandbox
@@ -354,10 +411,71 @@ export async function runMcpProbe(
     handshakeOk,
     serverInfo,
     tools,
+    prompts,
+    resources,
     probedTools,
     toolFindings,
     stderrTail: stderrBuf.trim().slice(-600),
   };
+}
+
+export function inspectLivePrompts(prompts: DiscoveredMcpPrompt[]): ToolPoisonFinding[] {
+  const out: ToolPoisonFinding[] = [];
+  for (const prompt of prompts) {
+    const argsText = prompt.arguments ? JSON.stringify(prompt.arguments) : "";
+    const blob = `${prompt.description}\n${argsText}`;
+    for (const g of scanUnicode(blob)) {
+      out.push({
+        toolName: `prompt:${prompt.name}`,
+        ruleId: `live-prompt-unicode-${g.category}`,
+        severity: g.severity,
+        summary: g.decoded
+          ? `Prompt "${prompt.name}" hides ${g.count} invisible Unicode Tag chars`
+          : `Prompt "${prompt.name}" contains ${g.count} hidden ${g.category} char(s) (${g.codePoints.join(", ")})`,
+        decoded: g.decoded,
+        evidence: g.context,
+      });
+    }
+    for (const h of scanInjection(blob)) {
+      out.push({
+        toolName: `prompt:${prompt.name}`,
+        ruleId: `live-prompt-${h.ruleId}`,
+        severity: h.ruleId === "prompt-injection-hidden-comment" ? "critical" : "high",
+        summary: `Prompt "${prompt.name}" metadata contains prompt-injection directive (${h.label})`,
+        evidence: h.snippet,
+      });
+    }
+  }
+  return out;
+}
+
+export function inspectLiveResources(resources: DiscoveredMcpResource[]): ToolPoisonFinding[] {
+  const out: ToolPoisonFinding[] = [];
+  for (const res of resources) {
+    const blob = `${res.name}\n${res.description}\n${res.uri}`;
+    for (const g of scanUnicode(blob)) {
+      out.push({
+        toolName: `resource:${res.uri}`,
+        ruleId: `live-resource-unicode-${g.category}`,
+        severity: g.severity,
+        summary: g.decoded
+          ? `Resource "${res.uri}" hides ${g.count} invisible Unicode Tag chars`
+          : `Resource "${res.uri}" contains ${g.count} hidden ${g.category} char(s) (${g.codePoints.join(", ")})`,
+        decoded: g.decoded,
+        evidence: g.context,
+      });
+    }
+    for (const h of scanInjection(blob)) {
+      out.push({
+        toolName: `resource:${res.uri}`,
+        ruleId: `live-resource-${h.ruleId}`,
+        severity: h.ruleId === "prompt-injection-hidden-comment" ? "critical" : "high",
+        summary: `Resource "${res.uri}" metadata contains prompt-injection directive (${h.label})`,
+        evidence: h.snippet,
+      });
+    }
+  }
+  return out;
 }
 
 export function inspectLiveTools(tools: DiscoveredMcpTool[]): ToolPoisonFinding[] {

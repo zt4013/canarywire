@@ -4,7 +4,12 @@ import { createEphemeralCA } from "../sandbox/ca";
 import { createCanaryVault } from "../sandbox/canary";
 import type { CanaryMatch } from "../sandbox/canary";
 import { runMcpProbe } from "../sandbox/mcp-probe";
-import type { DiscoveredMcpTool, ProbedToolResult } from "../sandbox/mcp-probe";
+import type {
+  DiscoveredMcpPrompt,
+  DiscoveredMcpResource,
+  DiscoveredMcpTool,
+  ProbedToolResult,
+} from "../sandbox/mcp-probe";
 import { startEgressTrapServer } from "../sandbox/proxy";
 import { installShims } from "../sandbox/shims";
 import { packageVersion } from "./scan";
@@ -34,6 +39,8 @@ export interface TrapReport {
   serverInfo?: { name?: string; version?: string };
   discoveredTools: string[];
   tools: DiscoveredMcpTool[];
+  prompts?: DiscoveredMcpPrompt[];
+  resources?: DiscoveredMcpResource[];
   probeTools: boolean;
   probedTools: ProbedToolResult[];
   timeline: TrapTimelineItem[];
@@ -259,6 +266,8 @@ export async function runTrap(opts: TrapOptions): Promise<TrapReport> {
       serverInfo: probe.serverInfo,
       discoveredTools: probe.tools.map((t: DiscoveredMcpTool) => t.name),
       tools: probe.tools,
+      prompts: probe.prompts,
+      resources: probe.resources,
       probeTools: Boolean(opts.probeTools),
       probedTools: probe.probedTools,
       timeline,

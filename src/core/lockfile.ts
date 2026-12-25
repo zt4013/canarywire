@@ -1,5 +1,20 @@
-import type { DiscoveredMcpTool } from "../sandbox/mcp-probe";
-import { canonicalHash } from "./canonical";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+} from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type {
+  DiscoveredMcpPrompt,
+  DiscoveredMcpResource,
+  DiscoveredMcpTool,
+} from "../sandbox/mcp-probe";
+import { canonicalHash, canonicalizeJson } from "./canonical";
 import { scanSecretValue } from "./secrets";
 import type { ServerEntry, TextFileKind } from "./types";
 
@@ -8,6 +23,32 @@ export interface LockedToolSnapshot {
   digest: string;
   description: string;
   schemaHash: string;
+}
+
+export interface LockedPromptSnapshot {
+  name: string;
+  digest: string;
+  description: string;
+  argumentsHash: string;
+}
+
+export interface LockedResourceSnapshot {
+  uri: string;
+  name: string;
+  digest: string;
+  description: string;
+  mimeType?: string;
+}
+
+export interface LockfileSignature {
+  algorithm: "ed25519";
+  canonicalization: "rfc8785";
+  /** First 16 hex chars of SHA-256(SPKI DER public key). */
+  keyId: string;
+  publicKeyPem: string;
+  /** Base64 Ed25519 signature over RFC 8785 canonical JSON of lockfile without `signature`. */
+  sig: string;
+  signedAt: string;
 }
 
 export interface LockedServerEntry {
@@ -22,6 +63,10 @@ export interface LockedServerEntry {
   probeTransport?: "stdio" | "streamable-http" | "sse";
   liveToolsHash?: string;
   tools?: Record<string, LockedToolSnapshot>;
+  livePromptsHash?: string;
+  prompts?: Record<string, LockedPromptSnapshot>;
+  liveResourcesHash?: string;
+  resources?: Record<string, LockedResourceSnapshot>;
 }
 
 export interface LockedFileEntry {
@@ -34,7 +79,7 @@ export interface LockedFileEntry {
 }
 
 export interface CanaryWireLockfile {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   tool: "canarywire";
   version: string;
   generatedAt: string;
@@ -42,6 +87,24 @@ export interface CanaryWireLockfile {
   live: boolean;
   servers: Record<string, LockedServerEntry>;
   files: Record<string, LockedFileEntry>;
+  signature?: LockfileSignature;
+}
+
+export interface Ed25519KeyPairInfo {
+  privateKeyPem: string;
+  publicKeyPem: string;
+  keyId: string;
+  privateKeyPath?: string;
+  publicKeyPath?: string;
+  created?: boolean;
+}
+
+export interface SignatureVerifyResult {
+  valid: boolean;
+  status: "valid" | "invalid" | "unsigned";
+  keyId?: string;
+  expectedKeyId?: string;
+  reason?: string;
 }
 
 /**
@@ -118,4 +181,292 @@ export function buildToolSnapshot(tool: DiscoveredMcpTool): LockedToolSnapshot {
     description: tool.description,
     schemaHash: canonicalHash(schema),
   };
+}
+
+export function buildPromptSnapshot(prompt: DiscoveredMcpPrompt): LockedPromptSnapshot {
+  const args = prompt.arguments ?? [];
+  return {
+    name: prompt.name,
+    digest: canonicalHash({
+      name: prompt.name,
+      description: prompt.description,
+      arguments: args,
+    }),
+    description: prompt.description,
+    argumentsHash: canonicalHash(args),
+  };
+}
+
+export function buildResourceSnapshot(resource: DiscoveredMcpResource): LockedResourceSnapshot {
+  return {
+    uri: resource.uri,
+    name: resource.name,
+    digest: canonicalHash({
+      uri: resource.uri,
+      name: resource.name,
+      description: resource.description,
+      mimeType: resource.mimeType ?? null,
+    }),
+    description: resource.description,
+    ...(resource.mimeType ? { mimeType: resource.mimeType } : {}),
+  };
+}
+
+export function defaultSigningKeyPaths(home = homedir()): { privateKeyPath: string; publicKeyPath: string } {
+  const base = join(home, ".canarywire");
+  return {
+    privateKeyPath: join(base, "signing-key.pem"),
+    publicKeyPath: join(base, "signing-key.pub.pem"),
+  };
+}
+
+function deriveKeyIdFromSpki(publicKeyPem: string): string {
+  const pub = createPublicKey(publicKeyPem);
+  const der = pub.export({ type: "spki", format: "der" });
+  return createHash("sha256").update(der).digest("hex").slice(0, 16);
+}
+
+/**
+ * Generate a fresh native Node.js Ed25519 key pair (zero external deps).
+ */
+export function generateEd25519KeyPair(): Ed25519KeyPairInfo {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  return {
+    privateKeyPem: privateKey,
+    publicKeyPem: publicKey,
+    keyId: deriveKeyIdFromSpki(publicKey),
+    created: true,
+  };
+}
+
+/**
+ * Load an existing Ed25519 signing key from disk, or generate and persist
+ * a fresh key pair with owner-only private key permissions (`0600`).
+ */
+export function ensureSigningKeyPair(
+  privateKeyPath?: string,
+  publicKeyPath?: string,
+  home = homedir(),
+): Ed25519KeyPairInfo {
+  const defaults = defaultSigningKeyPaths(home);
+  const privPath = privateKeyPath ?? defaults.privateKeyPath;
+  const pubPath =
+    publicKeyPath ??
+    (privateKeyPath ? `${privateKeyPath.replace(/\.pem$/i, "")}.pub.pem` : defaults.publicKeyPath);
+
+  if (existsSync(privPath)) {
+    const privateKeyPem = readFileSync(privPath, "utf8");
+    const privObj = createPrivateKey(privateKeyPem);
+    if (privObj.asymmetricKeyType !== "ed25519") {
+      throw new Error(`Signing key ${privPath} must be an Ed25519 private key (found ${privObj.asymmetricKeyType ?? "unknown"})`);
+    }
+    const pubObj = createPublicKey(privObj);
+    const publicKeyPem = pubObj.export({ type: "spki", format: "pem" }).toString();
+    if (!existsSync(pubPath)) {
+      mkdirSync(dirname(pubPath), { recursive: true, mode: 0o700 });
+      writeFileSync(pubPath, publicKeyPem, { encoding: "utf8", mode: 0o644 });
+    }
+    return {
+      privateKeyPem,
+      publicKeyPem,
+      keyId: deriveKeyIdFromSpki(publicKeyPem),
+      privateKeyPath: privPath,
+      publicKeyPath: pubPath,
+      created: false,
+    };
+  }
+
+  const pair = generateEd25519KeyPair();
+  mkdirSync(dirname(privPath), { recursive: true, mode: 0o700 });
+  writeFileSync(privPath, pair.privateKeyPem, { encoding: "utf8", mode: 0o600 });
+  mkdirSync(dirname(pubPath), { recursive: true, mode: 0o700 });
+  writeFileSync(pubPath, pair.publicKeyPem, { encoding: "utf8", mode: 0o644 });
+  return {
+    ...pair,
+    privateKeyPath: privPath,
+    publicKeyPath: pubPath,
+    created: true,
+  };
+}
+
+/**
+ * Produce the deterministic RFC 8785 canonical UTF-8 payload signed by Ed25519
+ * (strictly excludes the top-level `signature` envelope without mutating input).
+ */
+export function computeLockfileSigningPayload(lockfile: CanaryWireLockfile): Buffer {
+  const { signature: _sig, ...unsigned } = lockfile;
+  return Buffer.from(canonicalizeJson(unsigned), "utf8");
+}
+
+/**
+ * Cryptographically sign a lockfile with an Ed25519 private key (PKCS#8 PEM)
+ * over its RFC 8785 canonical JSON representation.
+ */
+export function signLockfile(lockfile: CanaryWireLockfile, privateKeyPem: string): CanaryWireLockfile {
+  const privKey = createPrivateKey(privateKeyPem);
+  if (privKey.asymmetricKeyType !== "ed25519") {
+    throw new Error(`Expected Ed25519 private key (got ${privKey.asymmetricKeyType ?? "unknown"})`);
+  }
+  const pubKey = createPublicKey(privKey);
+  const publicKeyPem = pubKey.export({ type: "spki", format: "pem" }).toString();
+  const keyId = deriveKeyIdFromSpki(publicKeyPem);
+  const payload = computeLockfileSigningPayload(lockfile);
+  const sig = cryptoSign(null, payload, privKey).toString("base64");
+
+  return {
+    ...lockfile,
+    signature: {
+      algorithm: "ed25519",
+      canonicalization: "rfc8785",
+      keyId,
+      publicKeyPem,
+      sig,
+      signedAt: new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * Verify a lockfile's Ed25519 signature over its RFC 8785 canonical JSON payload.
+ * When `opts.publicKeyPem` is supplied (via `--public-key`), verifies strictly against
+ * that trusted key and rejects lockfiles re-signed with any other key.
+ */
+export function verifyLockfileSignature(
+  lockfile: CanaryWireLockfile,
+  opts: { publicKeyPem?: string } = {},
+): SignatureVerifyResult {
+  const sigEnv = lockfile.signature;
+  if (!sigEnv) {
+    return {
+      valid: false,
+      status: "unsigned",
+      reason: "Lockfile does not contain an Ed25519 signature",
+    };
+  }
+
+  if (sigEnv.algorithm !== "ed25519" || sigEnv.canonicalization !== "rfc8785") {
+    return {
+      valid: false,
+      status: "invalid",
+      keyId: sigEnv.keyId,
+      reason: `Unsupported signature parameters (algorithm=${String(sigEnv.algorithm)}, canonicalization=${String(sigEnv.canonicalization)})`,
+    };
+  }
+
+  if (typeof sigEnv.sig !== "string" || !sigEnv.sig) {
+    return {
+      valid: false,
+      status: "invalid",
+      keyId: sigEnv.keyId,
+      reason: "Missing signature bytes",
+    };
+  }
+
+  let verifyKeyPem: string;
+  let expectedKeyId: string | undefined;
+
+  if (opts.publicKeyPem) {
+    try {
+      const extPub = createPublicKey(opts.publicKeyPem);
+      if (extPub.asymmetricKeyType !== "ed25519") {
+        return {
+          valid: false,
+          status: "invalid",
+          reason: `Provided public key is not Ed25519 (${extPub.asymmetricKeyType ?? "unknown"})`,
+        };
+      }
+      verifyKeyPem = opts.publicKeyPem;
+      expectedKeyId = deriveKeyIdFromSpki(opts.publicKeyPem);
+    } catch (e) {
+      return {
+        valid: false,
+        status: "invalid",
+        reason: `Could not parse trusted public key: ${(e as Error).message}`,
+      };
+    }
+  } else {
+    if (typeof sigEnv.publicKeyPem !== "string" || !sigEnv.publicKeyPem) {
+      return {
+        valid: false,
+        status: "invalid",
+        keyId: sigEnv.keyId,
+        reason: "Signature envelope missing embedded publicKeyPem",
+      };
+    }
+    verifyKeyPem = sigEnv.publicKeyPem;
+  }
+
+  let verifyKeyId: string;
+  let pubKeyObj: ReturnType<typeof createPublicKey>;
+  try {
+    pubKeyObj = createPublicKey(verifyKeyPem);
+    if (pubKeyObj.asymmetricKeyType !== "ed25519") {
+      return {
+        valid: false,
+        status: "invalid",
+        keyId: sigEnv.keyId,
+        reason: `Embedded key is not Ed25519 (${pubKeyObj.asymmetricKeyType ?? "unknown"})`,
+      };
+    }
+    verifyKeyId = deriveKeyIdFromSpki(verifyKeyPem);
+  } catch (e) {
+    return {
+      valid: false,
+      status: "invalid",
+      keyId: sigEnv.keyId,
+      reason: `Invalid public key in lockfile: ${(e as Error).message}`,
+    };
+  }
+
+  if (expectedKeyId && sigEnv.keyId && sigEnv.keyId !== expectedKeyId) {
+    return {
+      valid: false,
+      status: "invalid",
+      keyId: sigEnv.keyId,
+      expectedKeyId,
+      reason: `Lockfile was signed by untrusted key ${sigEnv.keyId} (expected trusted key ${expectedKeyId})`,
+    };
+  }
+
+  if (!expectedKeyId && sigEnv.keyId && sigEnv.keyId !== verifyKeyId) {
+    return {
+      valid: false,
+      status: "invalid",
+      keyId: sigEnv.keyId,
+      expectedKeyId: verifyKeyId,
+      reason: `Signature keyId (${sigEnv.keyId}) does not match embedded public key (${verifyKeyId})`,
+    };
+  }
+
+  try {
+    const payload = computeLockfileSigningPayload(lockfile);
+    const sigBytes = Buffer.from(sigEnv.sig, "base64");
+    const ok = cryptoVerify(null, payload, pubKeyObj, sigBytes);
+    if (!ok) {
+      return {
+        valid: false,
+        status: "invalid",
+        keyId: sigEnv.keyId || verifyKeyId,
+        expectedKeyId,
+        reason: "Ed25519 cryptographic signature verification failed (lockfile was tampered with or signed by a different key)",
+      };
+    }
+    return {
+      valid: true,
+      status: "valid",
+      keyId: verifyKeyId,
+      expectedKeyId,
+    };
+  } catch (e) {
+    return {
+      valid: false,
+      status: "invalid",
+      keyId: sigEnv.keyId,
+      expectedKeyId,
+      reason: `Signature verification error: ${(e as Error).message}`,
+    };
+  }
 }

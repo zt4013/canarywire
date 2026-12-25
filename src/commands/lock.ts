@@ -5,19 +5,29 @@ import { discoverMachine, discoverTarget } from "../adapters/discover";
 import type { DiscoverContext } from "../adapters/discover";
 import { canonicalHash, sha256Hex } from "../core/canonical";
 import {
+  buildPromptSnapshot,
+  buildResourceSnapshot,
   buildToolSnapshot,
   commandSummary,
   computeServerCommandHash,
+  ensureSigningKeyPair,
   makeServerKey,
+  signLockfile,
 } from "../core/lockfile";
 import type {
   CanaryWireLockfile,
   LockedFileEntry,
+  LockedPromptSnapshot,
+  LockedResourceSnapshot,
   LockedServerEntry,
   LockedToolSnapshot,
 } from "../core/lockfile";
 import type { Severity } from "../core/types";
-import type { DiscoveredMcpTool } from "../sandbox/mcp-probe";
+import type {
+  DiscoveredMcpPrompt,
+  DiscoveredMcpResource,
+  DiscoveredMcpTool,
+} from "../sandbox/mcp-probe";
 import { probeRemoteMcpServer } from "../sandbox/remote-mcp-probe";
 import { makeDisplay, packageVersion } from "./scan";
 import { runTrap } from "./trap";
@@ -26,6 +36,9 @@ export interface LockOptions {
   target?: string;
   outputPath?: string;
   live?: boolean;
+  sign?: boolean;
+  signingKeyPath?: string;
+  publicKeyPath?: string;
   timeoutMs?: number;
   settleMs?: number;
   allowedDomains?: string[];
@@ -48,12 +61,17 @@ export interface LockResult {
   version: string;
   outputPath: string;
   written: boolean;
+  signed: boolean;
+  signatureKeyId?: string;
+  publicKeyPath?: string;
   durationMs: number;
   lockfile: CanaryWireLockfile;
   counts: {
     servers: number;
     liveProbedServers: number;
     tools: number;
+    prompts: number;
+    resources: number;
     files: number;
   };
   warnings: LockWarning[];
@@ -82,6 +100,41 @@ function attachLockedTools(entry: LockedServerEntry, tools: DiscoveredMcpTool[])
   return sortedTools.length;
 }
 
+function attachLockedPrompts(entry: LockedServerEntry, prompts: DiscoveredMcpPrompt[]): number {
+  const sorted = [...prompts].sort((a, b) => cmpCodeUnits(a.name, b.name));
+  const map: Record<string, LockedPromptSnapshot> = {};
+  for (const p of sorted) {
+    map[p.name] = buildPromptSnapshot(p);
+  }
+  entry.prompts = map;
+  entry.livePromptsHash = canonicalHash(
+    sorted.map((p) => ({
+      name: p.name,
+      description: p.description,
+      arguments: p.arguments ?? [],
+    })),
+  );
+  return sorted.length;
+}
+
+function attachLockedResources(entry: LockedServerEntry, resources: DiscoveredMcpResource[]): number {
+  const sorted = [...resources].sort((a, b) => cmpCodeUnits(a.uri, b.uri));
+  const map: Record<string, LockedResourceSnapshot> = {};
+  for (const r of sorted) {
+    map[r.uri] = buildResourceSnapshot(r);
+  }
+  entry.resources = map;
+  entry.liveResourcesHash = canonicalHash(
+    sorted.map((r) => ({
+      uri: r.uri,
+      name: r.name,
+      description: r.description,
+      mimeType: r.mimeType ?? null,
+    })),
+  );
+  return sorted.length;
+}
+
 export async function runLock(options: LockOptions = {}): Promise<LockResult> {
   const startedAt = Date.now();
   const home = options.home ?? homedir();
@@ -108,6 +161,8 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
   const serverEntries: LockedServerEntry[] = [];
   let liveProbedServers = 0;
   let totalTools = 0;
+  let totalPrompts = 0;
+  let totalResources = 0;
 
   for (const server of discovery.servers) {
     const key = makeServerKey(server, usedServerKeys);
@@ -139,6 +194,8 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
           entry.probeTransport = "stdio";
           liveProbedServers++;
           totalTools += attachLockedTools(entry, trap.tools);
+          totalPrompts += attachLockedPrompts(entry, trap.prompts ?? []);
+          totalResources += attachLockedResources(entry, trap.resources ?? []);
         } else {
           warnings.push({
             severity: "medium",
@@ -179,6 +236,8 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
           }
           liveProbedServers++;
           totalTools += attachLockedTools(entry, remote.tools);
+          totalPrompts += attachLockedPrompts(entry, remote.prompts ?? []);
+          totalResources += attachLockedResources(entry, remote.resources ?? []);
         } else {
           warnings.push({
             severity: "medium",
@@ -244,8 +303,8 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
   const files: Record<string, LockedFileEntry> = {};
   for (const f of fileEntries) files[f.key] = f;
 
-  const lockfile: CanaryWireLockfile = {
-    schemaVersion: 1,
+  let lockfile: CanaryWireLockfile = {
+    schemaVersion: 2,
     tool: "canarywire",
     version: packageVersion(),
     generatedAt: new Date().toISOString(),
@@ -254,6 +313,17 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
     servers,
     files,
   };
+
+  let signed = false;
+  let signatureKeyId: string | undefined;
+  let publicKeyPath: string | undefined;
+  if (options.sign) {
+    const keyPair = ensureSigningKeyPair(options.signingKeyPath, options.publicKeyPath, home);
+    lockfile = signLockfile(lockfile, keyPair.privateKeyPem);
+    signed = true;
+    signatureKeyId = lockfile.signature?.keyId;
+    publicKeyPath = keyPair.publicKeyPath;
+  }
 
   const shouldWrite = options.write !== false;
   if (shouldWrite) {
@@ -266,12 +336,17 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
     version: lockfile.version,
     outputPath,
     written: shouldWrite,
+    signed,
+    signatureKeyId,
+    publicKeyPath,
     durationMs: Date.now() - startedAt,
     lockfile,
     counts: {
       servers: serverEntries.length,
       liveProbedServers,
       tools: totalTools,
+      prompts: totalPrompts,
+      resources: totalResources,
       files: fileEntries.length,
     },
     warnings,

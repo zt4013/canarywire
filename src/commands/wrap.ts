@@ -58,8 +58,9 @@ export function loadLockedToolsForWrap(
   } catch (e) {
     throw new Error(`could not parse lockfile ${absPath}: ${(e as Error).message}`);
   }
-  if (typeof parsed !== "object" || parsed === null || (parsed as { schemaVersion?: unknown }).schemaVersion !== 1) {
-    throw new Error(`invalid lockfile schema in ${absPath} (expected schemaVersion: 1)`);
+  const schemaVer = typeof parsed === "object" && parsed !== null ? (parsed as { schemaVersion?: unknown }).schemaVersion : undefined;
+  if (schemaVer !== 1 && schemaVer !== 2) {
+    throw new Error(`invalid lockfile schema in ${absPath} (expected schemaVersion: 1 or 2)`);
   }
   const lf = parsed as CanaryWireLockfile;
   const entries = Object.values(lf.servers ?? {});

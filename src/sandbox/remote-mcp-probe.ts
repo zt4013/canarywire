@@ -1,5 +1,10 @@
-import { inspectLiveTools } from "./mcp-probe";
-import type { DiscoveredMcpTool, ToolPoisonFinding } from "./mcp-probe";
+import { inspectLivePrompts, inspectLiveResources, inspectLiveTools } from "./mcp-probe";
+import type {
+  DiscoveredMcpPrompt,
+  DiscoveredMcpResource,
+  DiscoveredMcpTool,
+  ToolPoisonFinding,
+} from "./mcp-probe";
 
 /**
  * Read-only remote MCP JSON-RPC 2.0 probe for Streamable HTTP and Legacy HTTP+SSE servers.
@@ -28,6 +33,8 @@ export interface RemoteMcpProbeResult {
   transport: RemoteMcpTransport;
   serverInfo?: { name?: string; version?: string };
   tools: DiscoveredMcpTool[];
+  prompts?: DiscoveredMcpPrompt[];
+  resources?: DiscoveredMcpResource[];
   toolFindings: ToolPoisonFinding[];
   error?: string;
 }
@@ -113,6 +120,56 @@ function parseToolsFromResult(result: Record<string, unknown> | undefined): {
       ? result["nextCursor"]
       : undefined;
   return { tools, nextCursor };
+}
+
+function parsePromptsFromResult(result: Record<string, unknown> | undefined): {
+  prompts: DiscoveredMcpPrompt[];
+  nextCursor?: string;
+} {
+  const prompts: DiscoveredMcpPrompt[] = [];
+  const raw = result?.["prompts"];
+  if (Array.isArray(raw)) {
+    for (const p of raw) {
+      if (typeof p === "object" && p !== null) {
+        const pr = p as Record<string, unknown>;
+        const name = typeof pr["name"] === "string" ? pr["name"] : "unnamed";
+        const description = typeof pr["description"] === "string" ? pr["description"] : "";
+        const args = Array.isArray(pr["arguments"]) ? pr["arguments"] : undefined;
+        prompts.push({ name, description, ...(args ? { arguments: args } : {}) });
+      }
+    }
+  }
+  const nextCursor =
+    typeof result?.["nextCursor"] === "string" && result["nextCursor"].length > 0
+      ? result["nextCursor"]
+      : undefined;
+  return { prompts, nextCursor };
+}
+
+function parseResourcesFromResult(result: Record<string, unknown> | undefined): {
+  resources: DiscoveredMcpResource[];
+  nextCursor?: string;
+} {
+  const resources: DiscoveredMcpResource[] = [];
+  const raw = result?.["resources"];
+  if (Array.isArray(raw)) {
+    for (const r of raw) {
+      if (typeof r === "object" && r !== null) {
+        const rr = r as Record<string, unknown>;
+        const uri = typeof rr["uri"] === "string" ? rr["uri"] : "";
+        if (!uri) continue;
+        const name = typeof rr["name"] === "string" ? rr["name"] : uri;
+        const description = typeof rr["description"] === "string" ? rr["description"] : "";
+        const mimeType = typeof rr["mimeType"] === "string" ? rr["mimeType"] : undefined;
+        resources.push({ uri, name, description, ...(mimeType ? { mimeType } : {}) });
+      }
+    }
+  }
+  const nextCursor =
+    typeof result?.["nextCursor"] === "string" && result["nextCursor"].length > 0
+      ? result["nextCursor"]
+      : undefined;
+  return { resources, nextCursor };
 }
 
 function parseServerInfo(result: Record<string, unknown> | undefined): { name?: string; version?: string } | undefined {
@@ -431,6 +488,10 @@ async function tryStreamableHttp(
     }
 
     const serverInfo = parseServerInfo(init.msg.result);
+    const caps =
+      typeof init.msg.result["capabilities"] === "object" && init.msg.result["capabilities"] !== null
+        ? (init.msg.result["capabilities"] as Record<string, unknown>)
+        : {};
 
     // Best-effort initialized notification
     await postRpc({ jsonrpc: "2.0", method: "notifications/initialized" }).catch(() => {});
@@ -471,6 +532,45 @@ async function tryStreamableHttp(
       cursor = parsed.nextCursor;
     }
 
+    // Best-effort paginated prompts/list & resources/list when advertised by server capabilities
+    const prompts: DiscoveredMcpPrompt[] = [];
+    if (caps["prompts"] !== undefined) {
+      const seenPromptCursors = new Set<string>();
+      let pCursor: string | undefined;
+      for (let page = 0; page < maxPages; page++) {
+        const resp = await postRpc(
+          { jsonrpc: "2.0", id: nextId, method: "prompts/list", params: pCursor ? { cursor: pCursor } : {} },
+          nextId,
+        ).catch(() => undefined);
+        nextId++;
+        if (!resp || resp.status < 200 || resp.status >= 300 || !resp.msg?.result) break;
+        const parsed = parsePromptsFromResult(resp.msg.result);
+        prompts.push(...parsed.prompts);
+        if (!parsed.nextCursor || seenPromptCursors.has(parsed.nextCursor)) break;
+        seenPromptCursors.add(parsed.nextCursor);
+        pCursor = parsed.nextCursor;
+      }
+    }
+
+    const resources: DiscoveredMcpResource[] = [];
+    if (caps["resources"] !== undefined) {
+      const seenResCursors = new Set<string>();
+      let rCursor: string | undefined;
+      for (let page = 0; page < maxPages; page++) {
+        const resp = await postRpc(
+          { jsonrpc: "2.0", id: nextId, method: "resources/list", params: rCursor ? { cursor: rCursor } : {} },
+          nextId,
+        ).catch(() => undefined);
+        nextId++;
+        if (!resp || resp.status < 200 || resp.status >= 300 || !resp.msg?.result) break;
+        const parsed = parseResourcesFromResult(resp.msg.result);
+        resources.push(...parsed.resources);
+        if (!parsed.nextCursor || seenResCursors.has(parsed.nextCursor)) break;
+        seenResCursors.add(parsed.nextCursor);
+        rCursor = parsed.nextCursor;
+      }
+    }
+
     return {
       fallbackToLegacySse: false,
       result: {
@@ -478,7 +578,13 @@ async function tryStreamableHttp(
         transport: "streamable-http",
         serverInfo,
         tools,
-        toolFindings: inspectLiveTools(tools),
+        prompts,
+        resources,
+        toolFindings: [
+          ...inspectLiveTools(tools),
+          ...inspectLivePrompts(prompts),
+          ...inspectLiveResources(resources),
+        ],
       },
     };
   } finally {
@@ -725,6 +831,10 @@ async function tryLegacySse(
     }
 
     const serverInfo = parseServerInfo(initMsg.result);
+    const caps =
+      typeof initMsg.result["capabilities"] === "object" && initMsg.result["capabilities"] !== null
+        ? (initMsg.result["capabilities"] as Record<string, unknown>)
+        : {};
     await sendSseRpc({ jsonrpc: "2.0", method: "notifications/initialized" }).catch(() => {});
 
     const tools: DiscoveredMcpTool[] = [];
@@ -758,12 +868,56 @@ async function tryLegacySse(
       cursor = parsed.nextCursor;
     }
 
+    const prompts: DiscoveredMcpPrompt[] = [];
+    if (caps["prompts"] !== undefined) {
+      const seenPromptCursors = new Set<string>();
+      let pCursor: string | undefined;
+      for (let page = 0; page < maxPages; page++) {
+        const msg = await sendSseRpc(
+          { jsonrpc: "2.0", id: nextId, method: "prompts/list", params: pCursor ? { cursor: pCursor } : {} },
+          nextId,
+        ).catch(() => undefined);
+        nextId++;
+        if (!msg?.result) break;
+        const parsed = parsePromptsFromResult(msg.result);
+        prompts.push(...parsed.prompts);
+        if (!parsed.nextCursor || seenPromptCursors.has(parsed.nextCursor)) break;
+        seenPromptCursors.add(parsed.nextCursor);
+        pCursor = parsed.nextCursor;
+      }
+    }
+
+    const resources: DiscoveredMcpResource[] = [];
+    if (caps["resources"] !== undefined) {
+      const seenResCursors = new Set<string>();
+      let rCursor: string | undefined;
+      for (let page = 0; page < maxPages; page++) {
+        const msg = await sendSseRpc(
+          { jsonrpc: "2.0", id: nextId, method: "resources/list", params: rCursor ? { cursor: rCursor } : {} },
+          nextId,
+        ).catch(() => undefined);
+        nextId++;
+        if (!msg?.result) break;
+        const parsed = parseResourcesFromResult(msg.result);
+        resources.push(...parsed.resources);
+        if (!parsed.nextCursor || seenResCursors.has(parsed.nextCursor)) break;
+        seenResCursors.add(parsed.nextCursor);
+        rCursor = parsed.nextCursor;
+      }
+    }
+
     return {
       handshakeOk: true,
       transport: "sse",
       serverInfo,
       tools,
-      toolFindings: inspectLiveTools(tools),
+      prompts,
+      resources,
+      toolFindings: [
+        ...inspectLiveTools(tools),
+        ...inspectLivePrompts(prompts),
+        ...inspectLiveResources(resources),
+      ],
     };
   } catch (e) {
     if (outerSignal.aborted) throw e;

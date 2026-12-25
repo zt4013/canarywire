@@ -139,7 +139,11 @@ DAEMON OPTIONS
 
 LOCK / VERIFY OPTIONS
   [path]                 Lock/verify a specific skill or project directory
-  --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock/verify tools/list (RFC 8785)
+  --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock/verify tools/prompts/resources
+  --sign                 Sign canarywire.lock.json with local Ed25519 private key (auto-generates if absent)
+  --key <file>           Ed25519 private key PEM path for \`lock --sign\` (default: ~/.canarywire/signing-key.pem)
+  --public-key <file>    Trusted Ed25519 public key PEM path for \`verify\` (enforces signature check)
+  --require-signature    Fail \`verify\` with exit code 2 if lockfile is unsigned
   -o, --out <file>       Output lockfile path for \`lock\`, or report file for \`verify\` (--html/--sarif/--json)
   -f, --lockfile <file>  Lockfile path for \`verify\` (default: ./canarywire.lock.json)
   --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
@@ -303,6 +307,10 @@ async function main(argv: string[]): Promise<number> {
         quiet: { type: "boolean" },
         live: { type: "boolean" },
         "no-live": { type: "boolean" },
+        sign: { type: "boolean" },
+        key: { type: "string" },
+        "public-key": { type: "string" },
+        "require-signature": { type: "boolean" },
         global: { type: "boolean" },
         "hook-only": { type: "boolean" },
         "wrap-only": { type: "boolean" },
@@ -696,6 +704,8 @@ async function main(argv: string[]): Promise<number> {
         target,
         outputPath: values.out ?? values.lockfile,
         live,
+        sign: Boolean(values.sign),
+        signingKeyPath: values.key,
         timeoutMs,
         settleMs,
         allowedDomains,
@@ -733,6 +743,8 @@ async function main(argv: string[]): Promise<number> {
       const report = await runVerify({
         target,
         lockfilePath: values.lockfile ?? (isReportFile ? undefined : values.out),
+        publicKeyPath: values["public-key"],
+        requireSignature: Boolean(values["require-signature"]),
         live,
         timeoutMs,
         settleMs,
