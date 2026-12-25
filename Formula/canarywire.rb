@@ -1,7 +1,7 @@
 class Canarywire < Formula
   desc "Little Snitch for AI agents & MCP servers (100% local, zero telemetry)"
   homepage "https://github.com/zt4013/canarywire"
-  version "1.0.0"
+  version "2.0.0"
   license "MIT"
 
   on_macos do

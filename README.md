@@ -168,11 +168,11 @@ Detects 12 high-signal risk classes with near-zero false positives:
   npx canarywire scan --wall-of-shame --branch main --json
   ```
 
-### 1b. Official GitHub Action (`zt4013/canarywire@v1.0.0`)
+### 1b. Official GitHub Action (`zt4013/canarywire@v2.0.0`)
 Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:` and `baseline:` inputs):
 
 ```yaml
-- uses: zt4013/canarywire@v1.0.0
+- uses: zt4013/canarywire@v2.0.0
   with:
     path: "."
     fail-on: "high"
@@ -263,15 +263,15 @@ npx canarywire doctor
 npx canarywire unwrap
 ```
 
-- Flags: `--global`, `--hook-only`, `--wrap-only`, `--keep-hook`, `--dry-run`, `--mode <block|sanitize|audit>`, `--launcher <canarywire|npx>`, `--with-baseline`, `--json`.
+- Flags: `--global`, `--hook-only`, `--wrap-only`, `--keep-hook`, `--dry-run`, `--mode <block|sanitize|audit|prompt>`, `--launcher <canarywire|npx>`, `--with-baseline`, `--json`.
 
 ---
 
-## v1.0.0 Stability Contract
+## v2.0.0 Stability Contract
 
-Starting with **`v1.0.0`**, CanaryWire follows [Semantic Versioning](https://semver.org/):
-- **Stable CLI surface**: commands (`scan`, `trap`, `wrap`, `lock`, `verify`, `init`, `unwrap`, `doctor`), documented flags, and exit codes (`0` clean · `1` runtime error · `2` threshold/drift breach · `64` invalid usage) will not break within `1.x`.
-- **Stable file schemas**: `canarywire.lock.json` (`schemaVersion: 1`), `canarywire.baseline.json` (`schemaVersion: 1`), `.canarywirerc.json`, and `--json` report outputs are backward-compatible within `1.x`.
+CanaryWire follows [Semantic Versioning](https://semver.org/):
+- **Stable CLI surface**: commands (`scan`, `trap`, `wrap`, `proxy`, `daemon`, `lock`, `verify`, `init`, `unwrap`, `doctor`), documented flags, and exit codes (`0` clean · `1` runtime error · `2` threshold/drift breach · `64` invalid usage) will not break within `2.x`.
+- **Stable file schemas**: `canarywire.lock.json` (`schemaVersion: 2`, with full backward-compatible support for `schemaVersion: 1`), `canarywire.baseline.json` (`schemaVersion: 1`), `.canarywirerc.json`, and `--json` report outputs are backward-compatible within `2.x`.
 - **Changelog & Security**: see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
 
 ---
@@ -286,7 +286,7 @@ CanaryWire runs **100% in user space** without `sudo`/Administrator, kernel exte
 
 ## CanaryWire Pro Desktop *(Optional · Waitlist)*
 
-The **CanaryWire CLI (`scan`, `trap`, `wrap`, `lock`, `verify`, `init`, `unwrap`, `doctor`) is and will remain 100% MIT open-source and free forever**.
+The **CanaryWire CLI (`scan`, `trap`, `wrap`, `proxy`, `daemon`, `lock`, `verify`, `init`, `unwrap`, `doctor`) is and will remain 100% MIT open-source and free forever**.
 
 If you want a permanent, zero-config menu-bar/tray guard on macOS & Windows powered by the same local engine:
 - **Real-time outbound approve/block popups** (true Little Snitch UX for every AI IDE & MCP process)

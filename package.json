@@ -1,7 +1,7 @@
 {
   "name": "canarywire",
-  "version": "1.0.0",
-  "description": "Little Snitch for AI agents: audit MCP servers, skills and rule files for hidden Unicode payloads, prompt injection, leaked secrets and risky configs. 100% local.",
+  "version": "2.0.0",
+  "description": "Little Snitch for AI agents: runtime MCP firewall, outbound DLP, cross-tool taint guard, remote HTTP/SSE proxy, Ed25519 lockfiles, and hidden Unicode / secret scanner. 100% local.",
   "author": "Zerui Yang",
   "repository": {
     "type": "git",
