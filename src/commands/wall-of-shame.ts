@@ -1,10 +1,13 @@
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
+import { extractServers } from "../adapters/discover";
+import { parseJsonc, parseToml } from "../adapters/parsers";
 import { gitShowFile, readGitHistory, resolveGitRoot } from "../core/git-history";
 import { scanInjection } from "../core/injection";
 import { applyPolicyAndBaseline, discoverConfigPath, loadConfigFile } from "../core/policy";
 import { countBySeverity, worstSeverity } from "../core/scoring";
 import { scanSecretsInText } from "../core/secrets";
+import { inspectServer } from "../core/server-rules";
 import { scanUnicode } from "../core/unicode";
 import type { Finding, Severity } from "../core/types";
 import { SEVERITY_ORDER } from "../core/types";
@@ -72,6 +75,25 @@ const MCP_CONFIG_BASENAMES = new Set([
 
 function isMcpConfigFile(filePath: string): boolean {
   return MCP_CONFIG_BASENAMES.has(basename(filePath).toLowerCase());
+}
+
+function inspectMcpSnapshot(snapshot: string, filePath: string, home: string): Finding[] {
+  let parsed: unknown;
+  try {
+    parsed = /\.toml$/i.test(filePath) ? parseToml(snapshot) : parseJsonc(snapshot);
+  } catch {
+    return [];
+  }
+  const servers = extractServers(parsed, "git-history", filePath);
+  const findings: Finding[] = [];
+  for (const server of servers) {
+    findings.push(...inspectServer(server, { display: (p) => p, home }));
+  }
+  return findings;
+}
+
+function findingKey(f: Finding): string {
+  return `${f.ruleId}|${f.subject ?? ""}|${f.evidence ?? ""}`;
 }
 
 function scanAddedText(source: string, addedLines: { line: number; text: string }[]): Finding[] {
@@ -181,22 +203,28 @@ export async function runWallOfShame(options: WallOfShameOptions = {}): Promise<
       const addedFindings = scanAddedText(file.path, file.addedLines);
       rawFindings.push(...addedFindings);
 
-      // For known MCP config files, also inspect the full snapshot if a risky secret/payload was touched.
-      if (isMcpConfigFile(file.path) && addedFindings.length === 0) {
+      // For known MCP config files, run full `inspectServer` on the commit snapshot
+      // and blame only rules newly introduced compared to the parent commit.
+      if (isMcpConfigFile(file.path)) {
         const snapshot = await gitShowFile(gitRoot, commit.hash, file.path);
         if (snapshot) {
-          for (const s of scanSecretsInText(snapshot)) {
-            const addedHasMatch = file.addedLines.some((l) => l.text.includes(s.preview.slice(0, 4)));
-            if (addedHasMatch) {
-              rawFindings.push({
-                ruleId: "secret-exposed",
-                severity: "high",
-                title: `${s.type} present in MCP config`,
-                detail: "Plaintext credential found in an MCP configuration file snapshot.",
-                evidence: s.preview,
-                source: file.path,
-                client: "git-history",
-              });
+          const currentServerFindings = inspectMcpSnapshot(snapshot, file.path, home);
+          if (currentServerFindings.length > 0) {
+            const parentSnapshot = await gitShowFile(gitRoot, `${commit.hash}^`, file.path);
+            const parentKeys = new Set(
+              parentSnapshot
+                ? inspectMcpSnapshot(parentSnapshot, file.path, home).map(findingKey)
+                : [],
+            );
+            const addedSecretKeys = new Set(
+              addedFindings
+                .filter((f) => f.ruleId === "secret-exposed")
+                .map((f) => f.evidence ?? ""),
+            );
+            for (const sf of currentServerFindings) {
+              if (parentKeys.has(findingKey(sf))) continue;
+              if (sf.ruleId === "secret-exposed" && addedSecretKeys.has(sf.evidence ?? "")) continue;
+              rawFindings.push(sf);
             }
           }
         }

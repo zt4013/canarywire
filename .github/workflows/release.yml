@@ -60,9 +60,12 @@ jobs:
       - name: Build & smoke-test standalone SEA binary
         run: npm run build:sea
 
-      - name: Smoke-test --wall-of-shame on standalone binary
+      - name: Smoke-test --wall-of-shame, doctor & init on standalone binary
         shell: bash
-        run: ./build-sea/canarywire${{ matrix.ext }} scan --wall-of-shame --limit 5 --ascii
+        run: |
+          ./build-sea/canarywire${{ matrix.ext }} scan --wall-of-shame --limit 5 --ascii
+          ./build-sea/canarywire${{ matrix.ext }} doctor --json > /dev/null
+          ./build-sea/canarywire${{ matrix.ext }} init --dry-run --json > /dev/null
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'

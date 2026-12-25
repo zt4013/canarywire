@@ -6,6 +6,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runInternalDemoFixture } from "./demo-fixture-runner";
+import { runDoctor, runInit, runUnwrap } from "./commands/init";
+import type { WrapLauncher } from "./commands/init";
 import { runLock } from "./commands/lock";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runTrap } from "./commands/trap";
@@ -23,13 +25,21 @@ import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
 import type { WrapMode } from "./sandbox/stdio-firewall";
 import { createDemoHome, removeDemoHome } from "./demo";
-import { renderHtmlReport, renderTrapHtmlReport, renderVerifyHtmlReport } from "./ui/html-report";
+import {
+  renderHtmlReport,
+  renderTrapHtmlReport,
+  renderVerifyHtmlReport,
+  renderWallOfShameHtmlReport,
+} from "./ui/html-report";
 import { renderSarifReport, renderTrapSarifReport, renderVerifySarifReport } from "./ui/sarif-report";
 import {
+  renderDoctorReport,
+  renderInitReport,
   renderJson,
   renderLockReport,
   renderReport,
   renderTrapReport,
+  renderUnwrapReport,
   renderVerifyReport,
   renderWallOfShameReport,
   shouldUseAscii,
@@ -44,6 +54,9 @@ USAGE
   canarywire wrap [options] -- <cmd...>   Transparent stdio MCP runtime firewall & egress guard
   canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
   canarywire verify [path] [options]      Verify against canarywire.lock.json (exit 2 on drift)
+  canarywire init [path] [options]        One-command setup: wrap MCP configs + install Git pre-commit hook
+  canarywire unwrap [path] [options]      Restore wrapped MCP configs & remove CanaryWire Git hook
+  canarywire doctor [options]             Inspect runtime, wrapped MCP coverage, lockfile & hook health
 
 SCAN OPTIONS
   [path]                 Scan only this file or directory
@@ -101,6 +114,18 @@ LOCK / VERIFY OPTIONS
   --sarif                SARIF 2.1.0 JSON for \`verify\` (stdout, or pass -o <file>)
   --html                 Standalone dark-theme HTML report for \`verify\` (stdout, or pass -o <file>)
   --no-redact            Store/compare unredacted paths
+
+INIT / UNWRAP / DOCTOR OPTIONS
+  [path]                 Target project directory or MCP config file (default: current directory)
+  --global               Include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
+  --hook-only            In \`init\`, only install/update the Git pre-commit hook
+  --wrap-only            In \`init\`, only wrap stdio MCP server configs
+  --keep-hook            In \`unwrap\`, keep the Git pre-commit hook intact
+  --dry-run              Preview all planned config/hook changes without writing to disk
+  --mode <mode>          Wrap mode for \`init\`: block | sanitize | audit (default: block)
+  --launcher <bin>       Launcher written to MCP configs: canarywire | npx (default: canarywire)
+  --with-baseline        In \`init\`, create .canarywirerc.json + initial canarywire.baseline.json
+  --json                 Machine-readable JSON output
 
 COMMON OPTIONS
   --ascii                Plain ASCII box drawing
@@ -192,6 +217,13 @@ async function main(argv: string[]): Promise<number> {
         quiet: { type: "boolean" },
         live: { type: "boolean" },
         "no-live": { type: "boolean" },
+        global: { type: "boolean" },
+        "hook-only": { type: "boolean" },
+        "wrap-only": { type: "boolean" },
+        "keep-hook": { type: "boolean" },
+        "dry-run": { type: "boolean" },
+        launcher: { type: "string" },
+        "with-baseline": { type: "boolean" },
         out: { type: "string", short: "o" },
         lockfile: { type: "string", short: "f" },
         ascii: { type: "boolean" },
@@ -218,7 +250,16 @@ async function main(argv: string[]): Promise<number> {
     return command || values.help ? 0 : 64;
   }
 
-  if (command !== "scan" && command !== "trap" && command !== "wrap" && command !== "lock" && command !== "verify") {
+  if (
+    command !== "scan" &&
+    command !== "trap" &&
+    command !== "wrap" &&
+    command !== "lock" &&
+    command !== "verify" &&
+    command !== "init" &&
+    command !== "unwrap" &&
+    command !== "doctor"
+  ) {
     process.stderr.write(`Unknown command: ${command}\n\n${HELP}\n`);
     return 64;
   }
@@ -241,6 +282,84 @@ async function main(argv: string[]): Promise<number> {
     .flatMap((d) => d.split(","))
     .map((s) => s.trim())
     .filter(Boolean);
+
+  if (command === "init") {
+    const wrapModeRaw = values.mode ?? "block";
+    if (wrapModeRaw !== "block" && wrapModeRaw !== "sanitize" && wrapModeRaw !== "audit") {
+      process.stderr.write("--mode must be one of: block, sanitize, audit\n");
+      return 64;
+    }
+    const launcherRaw = values.launcher ?? "canarywire";
+    if (launcherRaw !== "canarywire" && launcherRaw !== "npx") {
+      process.stderr.write("--launcher must be one of: canarywire, npx\n");
+      return 64;
+    }
+    try {
+      const report = runInit({
+        target: positionals[1],
+        cwd: process.cwd(),
+        global: Boolean(values.global),
+        hookOnly: Boolean(values["hook-only"]),
+        wrapOnly: Boolean(values["wrap-only"]),
+        dryRun: Boolean(values["dry-run"]),
+        baseline: Boolean(values["with-baseline"] || values["update-baseline"]),
+        mode: wrapModeRaw as WrapMode,
+        launcher: launcherRaw as WrapLauncher,
+        failOn: (failOn as Severity | undefined) ?? "high",
+        redact: !values["no-redact"],
+      });
+      if (values.json) {
+        writeOrPrint(renderJson(report), values.out, "JSON init report");
+      } else {
+        process.stdout.write(renderInitReport(report, { color, ascii }) + "\n");
+      }
+      return 0;
+    } catch (e) {
+      process.stderr.write(`canarywire init: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  if (command === "unwrap") {
+    try {
+      const report = runUnwrap({
+        target: positionals[1],
+        cwd: process.cwd(),
+        global: Boolean(values.global),
+        keepHook: Boolean(values["keep-hook"]),
+        dryRun: Boolean(values["dry-run"]),
+        redact: !values["no-redact"],
+      });
+      if (values.json) {
+        writeOrPrint(renderJson(report), values.out, "JSON unwrap report");
+      } else {
+        process.stdout.write(renderUnwrapReport(report, { color, ascii }) + "\n");
+      }
+      return 0;
+    } catch (e) {
+      process.stderr.write(`canarywire unwrap: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  if (command === "doctor") {
+    try {
+      const report = runDoctor({
+        cwd: process.cwd(),
+        redact: !values["no-redact"],
+        isSea: isSeaBinary(),
+      });
+      if (values.json) {
+        writeOrPrint(renderJson(report), values.out, "JSON doctor report");
+      } else {
+        process.stdout.write(renderDoctorReport(report, { color, ascii }) + "\n");
+      }
+      return report.ok ? 0 : 2;
+    } catch (e) {
+      process.stderr.write(`canarywire doctor: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
 
   if (command === "wrap") {
     const cmdTokens = passthrough.length > 0 ? passthrough : positionals.slice(1);
@@ -442,7 +561,9 @@ async function main(argv: string[]): Promise<number> {
         noConfig: Boolean(values["no-config"]),
       });
 
-      if (values.json) {
+      if (values.html) {
+        writeOrPrint(renderWallOfShameHtmlReport(report), values.out, "HTML wall-of-shame report", false);
+      } else if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON wall-of-shame report");
       } else {
         process.stdout.write(

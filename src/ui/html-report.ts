@@ -1,5 +1,6 @@
 import type { TrapReport } from "../commands/trap";
 import type { VerifyReport } from "../commands/verify";
+import type { WallOfShameReport } from "../commands/wall-of-shame";
 import type { Finding, ScanReport, Severity } from "../core/types";
 import { SEVERITIES } from "../core/types";
 import { visualize } from "../core/unicode";
@@ -791,6 +792,194 @@ export function renderVerifyHtmlReport(report: VerifyReport): string {
 
     <footer>
       100% local &middot; Zero telemetry &middot; Zero external dependencies &middot; CanaryWire v${escapeHtml(report.version)}
+    </footer>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * Render a standalone, zero-dependency dark-theme HTML report for `canarywire scan --wall-of-shame`.
+ * Uses a strict Content-Security-Policy and escapes all untrusted git commit metadata and findings.
+ */
+export function renderWallOfShameHtmlReport(report: WallOfShameReport): string {
+  const c = report.severityCounts;
+  const maxRuleCount = Math.max(1, ...report.topRules.map((r) => r.commits));
+  const statusLabel = report.blockedCommits > 0 ? "WOULD BLOCK" : "CLEAN RECORD";
+  const statusTone = report.blockedCommits > 0 ? "tone-fail" : "tone-ok";
+
+  const topRulesHtml =
+    report.topRules.length > 0
+      ? report.topRules
+          .map((r) => {
+            const pct = Math.max(4, Math.round((r.commits / maxRuleCount) * 100));
+            return `
+        <div class="rule-bar-row">
+          <code class="rule-id">${escapeHtml(r.ruleId)}</code>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+          <span class="bar-count">${r.commits} commit${r.commits === 1 ? "" : "s"}</span>
+        </div>`;
+          })
+          .join("")
+      : `<div class="clean-banner"><strong>Clean record.</strong> No rules triggered across ${report.commitsScanned} scanned commit(s).</div>`;
+
+  const commitsHtml =
+    report.commits.length > 0
+      ? report.commits
+          .map((entry) => {
+            const rulesTags = entry.ruleIds
+              .map((rid) => `<span class="meta-pill">${escapeHtml(rid)}</span>`)
+              .join(" ");
+            const findingLines = entry.findings
+              .map((f) => {
+                const ev = f.evidence
+                  ? `<pre class="evidence"><code>${escapeHtml(visualize(f.evidence))}</code></pre>`
+                  : "";
+                return `
+          <div class="sub-finding">
+            ${severityBadge(f.severity)}
+            <strong>${escapeHtml(visualize(f.title))}</strong>
+            <code class="source-path">${escapeHtml(visualize(f.source))}${f.line ? `:${f.line}` : ""}</code>
+            ${ev}
+          </div>`;
+              })
+              .join("");
+            const actionBadge = entry.wouldBlock
+              ? `<span class="badge sev-critical">WOULD BLOCK</span>`
+              : `<span class="badge sev-info">WARN</span>`;
+            return `
+      <article class="finding-card sev-border-${entry.worstSeverity}">
+        <div class="finding-head">
+          ${actionBadge}
+          ${severityBadge(entry.worstSeverity)}
+          <h3>${escapeHtml(visualize(entry.subject))}</h3>
+        </div>
+        <div class="finding-meta">
+          <code class="source-path">${escapeHtml(entry.hash)}</code>
+          <span class="meta-pill">${escapeHtml(entry.date)}</span>
+          <span class="meta-pill">${escapeHtml(visualize(entry.author))}</span>
+          ${rulesTags}
+        </div>
+        <div class="sub-findings">${findingLines}</div>
+      </article>`;
+          })
+          .join("")
+      : `<div class="clean-banner"><strong>0 / ${report.commitsScanned} commits would be blocked.</strong> Your Git history passed cleanly at threshold <code>${escapeHtml(report.blockThreshold)}</code>.</div>`;
+
+  const filterChips = [
+    `<span class="meta-pill">Ref: ${escapeHtml(visualize(report.ref))}</span>`,
+    `<span class="meta-pill">Threshold: ${escapeHtml(report.blockThreshold)}</span>`,
+    `<span class="meta-pill">Scanned: ${report.commitsScanned} / limit ${report.limit}</span>`,
+    ...(report.skippedFiles > 0 ? [`<span class="meta-pill">Skipped: ${report.skippedFiles} large/binary</span>`] : []),
+    ...(report.author ? [`<span class="meta-pill">Author: ${escapeHtml(visualize(report.author))}</span>`] : []),
+    ...(report.since ? [`<span class="meta-pill">Since: ${escapeHtml(visualize(report.since))}</span>`] : []),
+  ].join(" ");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+  <title>CanaryWire Wall of Shame — ${report.blockedCommits}/${report.commitsScanned} Commits</title>
+  <style>
+    :root { --bg: #070b14; --panel: #0e1424; --border: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --cyan: #38bdf8; --amber: #f59e0b; --green: #22c55e; --red: #ef4444; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 32px 20px 56px; }
+    .topbar { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 18px; }
+    .brand-title { margin: 0; font-size: 1.5rem; letter-spacing: 0.04em; }
+    .brand-title span { color: var(--amber); }
+    .brand-sub { margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }
+    .meta-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+    .meta-pill { display: inline-block; padding: 3px 9px; border-radius: 999px; background: #162036; border: 1px solid var(--border); font-size: 0.76rem; color: var(--muted); font-family: var(--mono); }
+    .summary-grid { display: grid; grid-template-columns: 1.6fr repeat(4, 1fr); gap: 12px; margin: 22px 0; }
+    @media (max-width: 800px) { .summary-grid { grid-template-columns: 1fr 1fr; } }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .score-card { display: flex; flex-direction: column; justify-content: center; gap: 6px; }
+    .verdict-pill { display: inline-block; align-self: flex-start; padding: 5px 12px; border-radius: 6px; font-weight: 700; font-family: var(--mono); font-size: 0.85rem; }
+    .tone-ok { background: rgba(34,197,94,0.15); color: #86efac; border: 1px solid rgba(34,197,94,0.4); }
+    .tone-fail { background: rgba(239,68,68,0.15); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+    .big-ratio { font-size: 1.55rem; font-weight: 800; font-family: var(--mono); }
+    .stat-card { text-align: center; display: flex; flex-direction: column; justify-content: center; }
+    .stat-num { font-size: 1.8rem; font-weight: 800; font-family: var(--mono); }
+    .stat-label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .stat-card.critical .stat-num { color: #fca5a5; }
+    .stat-card.high .stat-num { color: #fdba74; }
+    .stat-card.medium .stat-num { color: #fde047; }
+    .stat-card.low .stat-num { color: #7dd3fc; }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-top: 18px; }
+    .panel h2 { margin: 0 0 14px; font-size: 1rem; letter-spacing: 0.03em; }
+    .rule-bar-row { display: grid; grid-template-columns: 260px 1fr 90px; gap: 12px; align-items: center; margin-bottom: 10px; }
+    @media (max-width: 700px) { .rule-bar-row { grid-template-columns: 1fr; gap: 4px; } }
+    .bar-track { height: 10px; background: #050811; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, #f59e0b, #ef4444); border-radius: 999px; }
+    .bar-count { text-align: right; font-family: var(--mono); font-size: 0.8rem; color: var(--muted); }
+    .finding-card { background: #090e1c; border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px; padding: 14px 16px; margin-bottom: 12px; }
+    .sev-border-critical { border-left-color: #ef4444; }
+    .sev-border-high { border-left-color: #f97316; }
+    .sev-border-medium { border-left-color: #eab308; }
+    .sev-border-low { border-left-color: #38bdf8; }
+    .sev-border-info { border-left-color: #64748b; }
+    .finding-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .finding-head h3 { margin: 0; font-size: 0.98rem; }
+    .finding-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+    .source-path { font-family: var(--mono); font-size: 0.78rem; color: var(--text); }
+    .rule-id { font-family: var(--mono); font-size: 0.78rem; color: var(--cyan); }
+    .sub-findings { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .sub-finding { padding: 8px 10px; background: rgba(14,20,36,0.7); border: 1px solid var(--border); border-radius: 6px; font-size: 0.86rem; display: flex; flex-direction: column; gap: 4px; }
+    .badge { display: inline-block; align-self: flex-start; padding: 2px 8px; border-radius: 4px; font-family: var(--mono); font-size: 0.72rem; font-weight: 700; }
+    .sev-critical { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    .sev-high { background: rgba(249,115,22,0.18); color: #fdba74; }
+    .sev-medium { background: rgba(234,179,8,0.18); color: #fde047; }
+    .sev-low { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+    .sev-info { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+    .clean-banner { background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.35); border-radius: 8px; padding: 14px 16px; color: #bbf7d0; }
+    .evidence { margin: 4px 0 0; padding: 8px 10px; background: #050811; border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 0.78rem; white-space: pre-wrap; word-break: break-word; }
+    footer { text-align: center; color: var(--muted); font-size: 0.8rem; margin-top: 28px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <h1 class="brand-title">CANARY<span>WIRE</span> WALL OF SHAME</h1>
+        <p class="brand-sub">Git History Dry-Run Audit &middot; Zero commits were harmed</p>
+      </div>
+      <div class="meta-bar">
+        <span class="meta-pill">v${escapeHtml(report.version)}</span>
+        <span class="meta-pill">${escapeHtml(report.generatedAt)}</span>
+      </div>
+    </header>
+
+    <section class="summary-grid" aria-label="Wall of Shame Summary">
+      <div class="card score-card">
+        <div class="verdict-pill ${statusTone}">${escapeHtml(statusLabel)}</div>
+        <div class="big-ratio">${report.blockedCommits} / ${report.commitsScanned} <span style="font-size:0.95rem;color:var(--muted)">(${report.blockedPercent.toFixed(1)}%)</span></div>
+      </div>
+      <div class="card stat-card critical"><div class="stat-num">${c.critical}</div><div class="stat-label">Critical</div></div>
+      <div class="card stat-card high"><div class="stat-num">${c.high}</div><div class="stat-label">High</div></div>
+      <div class="card stat-card medium"><div class="stat-num">${c.medium}</div><div class="stat-label">Medium</div></div>
+      <div class="card stat-card low"><div class="stat-num">${c.low}</div><div class="stat-label">Low</div></div>
+    </section>
+
+    <section class="panel">
+      <h2>Scan Scope</h2>
+      <div class="finding-meta">${filterChips}</div>
+    </section>
+
+    <section class="panel">
+      <h2>Top Triggered Rules (by Commits)</h2>
+      ${topRulesHtml}
+    </section>
+
+    <section class="panel">
+      <h2>Flagged Commits (${report.commits.length})</h2>
+      ${commitsHtml}
+    </section>
+
+    <footer>
+      100% local &middot; Zero telemetry &middot; Idea sparked by @jonlange_ &middot; CanaryWire v${escapeHtml(report.version)}
     </footer>
   </div>
 </body>

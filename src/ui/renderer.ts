@@ -1,3 +1,4 @@
+import type { DoctorReport, InitReport, UnwrapReport } from "../commands/init";
 import type { LockResult } from "../commands/lock";
 import type { TrapReport } from "../commands/trap";
 import type { VerifyReport } from "../commands/verify";
@@ -167,7 +168,9 @@ function renderFinding(f: Finding, paint: (s: string, style: string) => string, 
   return out;
 }
 
-export function renderJson(report: ScanReport | TrapReport | LockResult | VerifyReport | WallOfShameReport): string {
+export function renderJson(
+  report: ScanReport | TrapReport | LockResult | VerifyReport | WallOfShameReport | InitReport | UnwrapReport | DoctorReport,
+): string {
   return JSON.stringify(report, null, 2);
 }
 
@@ -442,5 +445,191 @@ export function renderWallOfShameReport(report: WallOfShameReport, opts: RenderO
 
   lines.push("");
   lines.push(paint("Dry-run only — no commits were harmed. (Idea sparked by @jonlange_)", ANSI.dim));
+  return lines.join("\n");
+}
+
+export function renderInitReport(report: InitReport, opts: Pick<RenderOptions, "color" | "ascii">): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", dot: "*", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", dot: "●", arrow: "›" };
+
+  const width = 66;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const wrappedServersTotal = report.configs.reduce((sum, c) => sum + c.serversChanged.length, 0);
+  const lines: string[] = [];
+
+  lines.push(rule(g.tl, g.tr));
+  lines.push(
+    line(
+      paint("CANARYWIRE INIT", ANSI.bold) +
+        paint(report.dryRun ? "  Dry-Run Preview (no files written)" : "  Zero-Friction Guard Setup", ANSI.dim),
+    ),
+  );
+  lines.push(rule(g.ml, g.mr));
+  lines.push(
+    line(`MCP servers wrapped: ${paint(String(wrappedServersTotal), ANSI.green + ANSI.bold)} · Mode: ${report.wrapMode} · Launcher: ${report.launcher}`),
+  );
+  lines.push(
+    line(`Pre-commit hook: ${paint(report.hook.status, report.hook.status === "skipped" ? ANSI.yellow : ANSI.green)}`),
+  );
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  if (report.configs.length === 0) {
+    lines.push(paint(`${g.dot} No project-local MCP config files found to wrap.`, ANSI.dim));
+  } else {
+    for (const c of report.configs) {
+      const tag =
+        c.action === "wrapped"
+          ? paint(report.dryRun ? "[WOULD WRAP]" : "[WRAPPED]", ANSI.green + ANSI.bold)
+          : c.action === "skipped"
+            ? paint("[SKIPPED]", ANSI.yellow)
+            : paint("[UNCHANGED]", ANSI.dim);
+      lines.push(`  ${tag} ${paint(sanitizeForTerminal(c.path), ANSI.cyan)} ${paint(`(${c.client})`, ANSI.dim)}`);
+      if (c.serversChanged.length > 0) {
+        lines.push(`    ${paint(g.arrow, ANSI.dim)} Wrapped: ${c.serversChanged.join(", ")}`);
+      }
+      if (c.alreadyWrapped > 0) {
+        lines.push(`    ${paint(g.arrow, ANSI.dim)} Already wrapped: ${c.alreadyWrapped} server(s)`);
+      }
+      if (c.backupPath) {
+        lines.push(`    ${paint(g.arrow, ANSI.dim)} Backup: ${sanitizeForTerminal(c.backupPath)}`);
+      }
+      if (c.skippedReason) {
+        lines.push(`    ${paint(g.arrow, ANSI.dim)} ${sanitizeForTerminal(c.skippedReason)}`);
+      }
+    }
+  }
+
+  lines.push("");
+  if (report.hook.path) {
+    const label = report.dryRun ? `Would ${report.hook.status === "updated" ? "update" : "install"}` : report.hook.status;
+    lines.push(`${paint(`${g.dot} Git pre-commit hook (${label}):`, ANSI.bold)} ${paint(sanitizeForTerminal(report.hook.path), ANSI.cyan)}`);
+  } else if (report.hook.reason) {
+    lines.push(paint(`${g.dot} Git pre-commit hook skipped: ${report.hook.reason}`, ANSI.dim));
+  }
+
+  if (report.policyCreated) {
+    lines.push(`${paint(`${g.dot} Policy file:`, ANSI.bold)} ${paint(sanitizeForTerminal(report.policyCreated), ANSI.cyan)}`);
+  }
+  if (report.baselineCreated) {
+    lines.push(
+      `${paint(`${g.dot} Baseline file:`, ANSI.bold)} ${paint(sanitizeForTerminal(report.baselineCreated.path), ANSI.cyan)} (${report.baselineCreated.entries} entry(s))`,
+    );
+  }
+
+  if (report.machineUnwrappedCount > 0) {
+    lines.push("");
+    lines.push(
+      paint(
+        `Tip: ${report.machineUnwrappedCount} machine-wide stdio MCP server(s) are still unwrapped. Run \`canarywire init --global\` to protect them too.`,
+        ANSI.yellow,
+      ),
+    );
+  }
+  lines.push(paint("Reversible anytime via `canarywire unwrap`.", ANSI.dim));
+  return lines.join("\n");
+}
+
+export function renderUnwrapReport(report: UnwrapReport, opts: Pick<RenderOptions, "color" | "ascii">): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", dot: "*", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", dot: "●", arrow: "›" };
+
+  const width = 66;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const unwrappedTotal = report.configs.reduce((sum, c) => sum + c.serversChanged.length, 0);
+  const lines: string[] = [];
+
+  lines.push(rule(g.tl, g.tr));
+  lines.push(
+    line(
+      paint("CANARYWIRE UNWRAP", ANSI.bold) +
+        paint(report.dryRun ? "  Dry-Run Preview (no files written)" : "  Restore Original Configs", ANSI.dim),
+    ),
+  );
+  lines.push(rule(g.ml, g.mr));
+  lines.push(line(`MCP servers restored: ${paint(String(unwrappedTotal), ANSI.cyan + ANSI.bold)} · Pre-commit hook: ${report.hook.status}`));
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  if (report.configs.length === 0) {
+    lines.push(paint(`${g.dot} No matching MCP config files found.`, ANSI.dim));
+  } else {
+    for (const c of report.configs) {
+      const tag =
+        c.action === "unwrapped"
+          ? paint(report.dryRun ? "[WOULD RESTORE]" : "[RESTORED]", ANSI.green + ANSI.bold)
+          : paint("[UNCHANGED]", ANSI.dim);
+      lines.push(`  ${tag} ${paint(sanitizeForTerminal(c.path), ANSI.cyan)} ${paint(`(${c.client})`, ANSI.dim)}`);
+      if (c.serversChanged.length > 0) {
+        lines.push(`    ${paint(g.arrow, ANSI.dim)} Restored: ${c.serversChanged.join(", ")}`);
+      }
+    }
+  }
+
+  lines.push("");
+  if (report.hook.path) {
+    lines.push(`${paint(`${g.dot} Git pre-commit hook (${report.hook.status}):`, ANSI.bold)} ${paint(sanitizeForTerminal(report.hook.path), ANSI.cyan)}`);
+  } else if (report.hook.reason) {
+    lines.push(paint(`${g.dot} Git pre-commit hook: ${report.hook.reason}`, ANSI.dim));
+  }
+  return lines.join("\n");
+}
+
+export function renderDoctorReport(report: DoctorReport, opts: Pick<RenderOptions, "color" | "ascii">): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", arrow: "›" };
+
+  const width = 66;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const badge = report.ok
+    ? paint(" [HEALTHY] ", ANSI.green + ANSI.bold)
+    : paint(" [ISSUES FOUND] ", ANSI.red + ANSI.bold);
+
+  const lines: string[] = [];
+  lines.push(rule(g.tl, g.tr));
+  lines.push(line(paint("CANARYWIRE DOCTOR", ANSI.bold) + paint("  Environment & Guard Health", ANSI.dim)));
+  lines.push(rule(g.ml, g.mr));
+  lines.push(line(`Status   ${badge}  Clients: ${report.summary.clients} · Wrapped MCP: ${report.summary.wrappedServers}/${report.summary.stdioServers}`));
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  for (const check of report.checks) {
+    const tag =
+      check.status === "ok"
+        ? paint("[OK]  ", ANSI.green + ANSI.bold)
+        : check.status === "warn"
+          ? paint("[WARN]", ANSI.yellow + ANSI.bold)
+          : check.status === "fail"
+            ? paint("[FAIL]", ANSI.red + ANSI.bold)
+            : paint("[INFO]", ANSI.blue);
+    lines.push(`  ${tag} ${paint(check.label.padEnd(18), ANSI.bold)} ${sanitizeForTerminal(check.summary)}`);
+    if (check.detail) {
+      lines.push(`         ${paint(g.arrow, ANSI.dim)} ${paint(sanitizeForTerminal(check.detail), ANSI.dim)}`);
+    }
+  }
   return lines.join("\n");
 }

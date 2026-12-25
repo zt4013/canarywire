@@ -43,3 +43,6 @@ jobs:
 
       - name: Smoke test scan --wall-of-shame
         run: node dist/cli.js scan --wall-of-shame --limit 5 --ascii
+
+      - name: Smoke test doctor & init --dry-run
+        run: node dist/cli.js doctor --ascii && node dist/cli.js init --dry-run --ascii

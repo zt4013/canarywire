@@ -83,7 +83,7 @@ Most MCP security scanners only run static regex/AST checks. Real-world agent co
 | **Ephemeral X.509 v3 CA + Local MITM Kill-Switch** | No | **Yes** (pure `node:crypto` ECDSA P-256, zero sudo, `451` outbound block) |
 | **Multi-encoding Exfiltration Detection** | No | **Yes** (plaintext, **all 3 Base64 byte offsets**, RFC 1035 DNS hex, URL-encoded) |
 | **RFC 8785 Live `tools/list` Rug-Pull Diff** | No | **Yes** (colored `- / +` Diff + exit code `2` for pre-commit & CI) |
-| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI ~267 KB, or standalone SEA binaries for Linux/macOS/Windows) |
+| Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI ~313 KB, or standalone SEA binaries for Linux/macOS/Windows) |
 
 ---
 
@@ -156,18 +156,19 @@ Detects 12 high-signal risk classes with near-zero false positives:
 - **Prompt Injection**: instruction overrides, concealment directives, SSH/cloud key read directives; escalated to `critical` when concealed inside Markdown HTML comments (`<!-- -->`).
 - **Secrets & Supply Chain**: vendor-prefixed secrets + Shannon entropy filter (masked previews only), `curl | sh` launchers, unpinned `npx -y` / `uvx` packages, plain-HTTP remote endpoints, over-broad filesystem roots (`/`, `~`, `$HOME`), and toxic `filesystem/shell + network` capability combos.
 - **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json`, `--sarif` (SARIF 2.1.0 for GitHub Code Scanning), `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), `--fail-on <critical|high|medium|low>`, `.canarywirerc.json` suppression policies (`--config` / `--no-config`, with glob matching & optional ISO `expires` dates), and incremental baselines (`--baseline` / `--update-baseline`).
-- **Git History Dry-Run (`--wall-of-shame`)**: see how many of your past commits CanaryWire would have blocked *before* turning on enforcement. Streams `git log -p -U0` (100% local, zero telemetry), attributes findings only to added lines, masks secrets, and defaults to exit code `0` (pass `--fail-on` to exit `2`):
+- **Git History Dry-Run (`--wall-of-shame`)**: see how many of your past commits CanaryWire would have blocked *before* turning on enforcement. Streams `git log -p -U0` (100% local, zero telemetry), attributes findings only to added lines, runs full `inspectServer` checks on historical MCP config snapshots (blaming only newly introduced rules vs. parent commit), masks secrets, and defaults to exit code `0` (pass `--fail-on` to exit `2`):
   ```bash
   npx canarywire scan --wall-of-shame
   npx canarywire scan --wall-of-shame --limit 100 --author "Your Name" --since 90d
+  npx canarywire scan --wall-of-shame --branch main --html -o wall-of-shame.html
   npx canarywire scan --wall-of-shame --branch main --json
   ```
 
-### 1b. Official GitHub Action (`zt4013/canarywire@v0.7.0`)
+### 1b. Official GitHub Action (`zt4013/canarywire@v1.0.0`)
 Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:` and `baseline:` inputs):
 
 ```yaml
-- uses: zt4013/canarywire@v0.7.0
+- uses: zt4013/canarywire@v1.0.0
   with:
     path: "."
     fail-on: "high"
@@ -210,19 +211,50 @@ Drop `canarywire wrap` directly into Cursor, Claude Code, or Antigravity `mcp.js
 - **Live rug-pull & indirect injection defense**: verifies `tools/list` against `--lockfile` (or mid-session TOFU pinning), enforces `--allow-tool` / `--deny-tool`, and blocks or strips invisible Unicode Tags in `tools/call` outputs (`--mode block | sanitize | audit`).
 - **Selective egress control**: allowlisted HTTPS domains pass through natively (`CONNECT` TCP passthrough) while unauthorized outbound requests are blocked (`451`) and logged.
 
+### 5. `init`, `unwrap`, and `doctor` — Zero-Friction Onboarding & Health Checks
+Adopt CanaryWire in 10 seconds with reversible, backup-first automation:
+
+```bash
+# Preview every change without modifying disk
+npx canarywire init --dry-run
+
+# Wrap project-local stdio MCP configs (.canarywire.bak backup) + install fenced Git pre-commit hook
+npx canarywire init
+
+# Also protect machine-wide AI client configs & scaffold policy/baseline for legacy repos
+npx canarywire init --global --with-baseline
+
+# Diagnose runtime (Node vs SEA), git, wrapped MCP coverage, lockfile, policy, and hook health
+npx canarywire doctor
+
+# Undo cleanly anytime (restores original command/args and strips only CanaryWire's hook block)
+npx canarywire unwrap
+```
+
+- Flags: `--global`, `--hook-only`, `--wrap-only`, `--keep-hook`, `--dry-run`, `--mode <block|sanitize|audit>`, `--launcher <canarywire|npx>`, `--with-baseline`, `--json`.
+
+---
+
+## v1.0.0 Stability Contract
+
+Starting with **`v1.0.0`**, CanaryWire follows [Semantic Versioning](https://semver.org/):
+- **Stable CLI surface**: commands (`scan`, `trap`, `wrap`, `lock`, `verify`, `init`, `unwrap`, `doctor`), documented flags, and exit codes (`0` clean · `1` runtime error · `2` threshold/drift breach · `64` invalid usage) will not break within `1.x`.
+- **Stable file schemas**: `canarywire.lock.json` (`schemaVersion: 1`), `canarywire.baseline.json` (`schemaVersion: 1`), `.canarywirerc.json`, and `--json` report outputs are backward-compatible within `1.x`.
+- **Changelog & Security**: see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
+
 ---
 
 ## Honest Threat-Model Boundary
 
-CanaryWire v0.7.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
+CanaryWire v1.0.0 is deliberately designed to run **100% in user space** (no `sudo`/Administrator, no kernel extensions, no permanent root CA installed on your OS):
 - **Covered**: Node.js MCP servers & scripts, Python MCP servers & scripts, and any Go/Rust/curl/shell binary that honors standard `HTTP_PROXY` / `HTTPS_PROXY` / `SSL_CERT_FILE` environment variables (~95% of the current MCP ecosystem).
-- **Not covered in v0.7.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
+- **Not covered in v1.0.0**: Statically compiled binaries that hardcode raw syscalls while explicitly ignoring proxy environment variables and OS CA bundles. Full OS/container network-namespace isolation for untrusted native binaries is planned for a future release.
 
 ---
 
 ## CanaryWire Pro Desktop *(Optional · Waitlist)*
 
-The **CanaryWire CLI (`scan`, `trap`, `lock`, `verify`) is and will remain 100% MIT open-source and free forever**.
+The **CanaryWire CLI (`scan`, `trap`, `wrap`, `lock`, `verify`, `init`, `unwrap`, `doctor`) is and will remain 100% MIT open-source and free forever**.
 
 If you want a permanent, zero-config menu-bar/tray guard on macOS & Windows powered by the same local engine:
 - **Real-time outbound approve/block popups** (true Little Snitch UX for every AI IDE & MCP process)
