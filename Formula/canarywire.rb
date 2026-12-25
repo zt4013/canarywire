@@ -7,20 +7,20 @@ class Canarywire < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-darwin-arm64.tar.gz"
-      sha256 "6e627dd82ae2a3e0650ea1cd6c33f831098f68c36a430525e3d856f9b72807e3"
+      sha256 "beb41026889eb5b2ebf257c8848f15e9f67c402f84848f8b3ecd96f78b1a258c"
     else
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-darwin-x64.tar.gz"
-      sha256 "96a675734a1a231e2e78ae29236bdcbd30172c71d42ecf03d2480b02d6de7142"
+      sha256 "34fc3d487c5069ad2d8403daff0f9914b30812a9bb23c965eb032d2384615b50"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-linux-arm64.tar.gz"
-      sha256 "6f42c845ceec94bc3b4b808fc421b93114bc59f4328c94e9db18e93cb8bdfc51"
+      sha256 "4c081d4b13c32a673716dbb639b6135d886bd736e363beecb4d693f5ab03f4d6"
     else
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-linux-x64.tar.gz"
-      sha256 "5299357a9ddccebba0a18f3c856dcf7790e1ecb982987e5911801a1f7b43606e"
+      sha256 "506c9b7c8f7b4c463a5052944f034e01e4f31c5ff5f8476d28781cb21ffffcb3"
     end
   end
 

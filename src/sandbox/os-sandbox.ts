@@ -387,9 +387,15 @@ export function prepareOsSandboxedSpawn(input: PrepareOsSandboxInput): PreparedO
       "/dev",
       "--proc",
       "/proc",
-      "--tmpfs",
-      "/tmp",
     ];
+
+    if (input.runtimeDir) {
+      const isolatedTmp = join(input.runtimeDir, "os-tmp");
+      mkdirSync(isolatedTmp, { recursive: true });
+      nextEnv["TMPDIR"] = isolatedTmp;
+      nextEnv["TEMP"] = isolatedTmp;
+      nextEnv["TMP"] = isolatedTmp;
+    }
 
     const writableSet = new Set<string>([resolve(input.cwd)]);
     if (input.runtimeDir) writableSet.add(resolve(input.runtimeDir));
