@@ -1,6 +1,7 @@
 import type { LockResult } from "../commands/lock";
 import type { TrapReport } from "../commands/trap";
 import type { VerifyReport } from "../commands/verify";
+import type { WallOfShameReport } from "../commands/wall-of-shame";
 import type { Finding, ScanReport, Severity } from "../core/types";
 import { SEVERITIES } from "../core/types";
 import { visualize } from "../core/unicode";
@@ -166,7 +167,7 @@ function renderFinding(f: Finding, paint: (s: string, style: string) => string, 
   return out;
 }
 
-export function renderJson(report: ScanReport | TrapReport | LockResult | VerifyReport): string {
+export function renderJson(report: ScanReport | TrapReport | LockResult | VerifyReport | WallOfShameReport): string {
   return JSON.stringify(report, null, 2);
 }
 
@@ -345,5 +346,101 @@ export function renderTrapReport(report: TrapReport, opts: Pick<RenderOptions, "
 
   lines.push("");
   lines.push(paint("Isolated fake $HOME & ephemeral CA cleaned up. Zero packets left localhost.", ANSI.dim));
+  return lines.join("\n");
+}
+
+function truncateText(text: string, maxLen: number): string {
+  return text.length <= maxLen ? text : text.slice(0, Math.max(0, maxLen - 1)) + "…";
+}
+
+export function renderWallOfShameReport(report: WallOfShameReport, opts: RenderOptions): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", dot: "*" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", dot: "●" };
+
+  const width = 68;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const lines: string[] = [];
+  const c = report.severityCounts;
+  const pct = report.blockedPercent.toFixed(1);
+  const blockColor = report.blockedCommits > 0 ? ANSI.red + ANSI.bold : ANSI.green + ANSI.bold;
+
+  lines.push(rule(g.tl, g.tr));
+  lines.push(line(paint("CANARYWIRE", ANSI.bold) + paint("  Wall of Shame (Git History Dry-Run)", ANSI.dim)));
+  lines.push(rule(g.ml, g.mr));
+  lines.push(
+    line(
+      `Would block      ${paint(`${report.blockedCommits} / ${report.commitsScanned} commits (${pct}%)`, blockColor)}`,
+    ),
+  );
+  const metaParts = [`Threshold: ${report.blockThreshold}`, `Ref: ${sanitizeForTerminal(report.ref)}`];
+  if (report.skippedFiles > 0) metaParts.push(`Skipped: ${report.skippedFiles} large/binary`);
+  if (report.author) metaParts.push(`Author: ${sanitizeForTerminal(report.author)}`);
+  if (report.since) metaParts.push(`Since: ${sanitizeForTerminal(report.since)}`);
+  lines.push(line(truncateText(metaParts.join(" · "), inner - 2)));
+  lines.push(
+    line(
+      [
+        paint(`${g.dot} ${c.critical} critical`, ANSI.red + ANSI.bold),
+        paint(`${g.dot} ${c.high} high`, ANSI.red),
+        paint(`${g.dot} ${c.medium} medium`, ANSI.yellow),
+        paint(`${g.dot} ${c.low} low`, ANSI.blue),
+      ].join("  "),
+    ),
+  );
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+
+  if (report.commits.length === 0) {
+    lines.push(
+      paint(
+        `${g.dot} Clean record: 0 / ${report.commitsScanned} commits would be blocked.`,
+        ANSI.green,
+      ),
+    );
+  } else {
+    if (report.topRules.length > 0) {
+      lines.push(paint("Top triggered rules (by commits):", ANSI.bold));
+      for (const r of report.topRules) {
+        const label = `${r.commits} commit${r.commits === 1 ? "" : "s"}`;
+        lines.push(`  ${paint(r.ruleId.padEnd(32), ANSI.cyan)} ${label}`);
+      }
+      lines.push("");
+    }
+
+    const shown = opts.limit > 0 ? report.commits.slice(0, opts.limit) : report.commits;
+    lines.push(
+      paint(
+        `Wall of Shame (showing ${shown.length} of ${report.commits.length} flagged commit${report.commits.length === 1 ? "" : "s"}):`,
+        ANSI.bold,
+      ),
+    );
+    for (const entry of shown) {
+      const style = SEV_STYLE[entry.worstSeverity];
+      const badge = paint(style.label.padEnd(8), style.color);
+      const author = truncateText(sanitizeForTerminal(entry.author), 14).padEnd(14);
+      const rules = truncateText(entry.ruleIds.join(", "), 26);
+      const subject = truncateText(sanitizeForTerminal(entry.subject), 42);
+      const marker = entry.wouldBlock ? "" : paint(" (warn)", ANSI.dim);
+      lines.push(
+        `  ${paint(entry.hash, ANSI.dim)}  ${entry.date}  ${author}  ${badge}  ${paint(rules, ANSI.yellow)}${marker}`,
+      );
+      lines.push(`           ${subject}`);
+    }
+    if (report.commits.length > shown.length) {
+      lines.push("");
+      lines.push(paint(`  … ${report.commits.length - shown.length} more commit(s) hidden. Pass --all to view every entry.`, ANSI.dim));
+    }
+  }
+
+  lines.push("");
+  lines.push(paint("Dry-run only — no commits were harmed. (Idea sparked by @jonlange_)", ANSI.dim));
   return lines.join("\n");
 }

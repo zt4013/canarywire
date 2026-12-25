@@ -8,6 +8,7 @@ import { runLock } from "./commands/lock";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runTrap } from "./commands/trap";
 import { runVerify } from "./commands/verify";
+import { runWallOfShame } from "./commands/wall-of-shame";
 import { runWrap } from "./commands/wrap";
 import {
   buildBaseline,
@@ -28,6 +29,7 @@ import {
   renderReport,
   renderTrapReport,
   renderVerifyReport,
+  renderWallOfShameReport,
   shouldUseAscii,
   shouldUseColor,
 } from "./ui/renderer";
@@ -56,6 +58,11 @@ SCAN OPTIONS
   -b, --baseline <file>  Suppress historical findings matching a baseline JSON file
   --update-baseline      Write/update the baseline file from current active findings
   --no-redact            Show full paths instead of ~
+  --wall-of-shame        Dry-run audit of git commit history (how many commits would be blocked)
+  --limit <n>            Max git commits to scan with --wall-of-shame (default: 200)
+  --since <expr>         Filter git commits by date expression (e.g. 30d, 2026-01-01)
+  --author <pattern>     Filter git commits by author name or email
+  --branch <ref>         Git ref/branch to scan with --wall-of-shame (default: HEAD)
 
 TRAP OPTIONS
   --demo                 Run the built-in synthetic QA MCP fixture inside the sandbox
@@ -148,6 +155,11 @@ async function main(argv: string[]): Promise<number> {
         baseline: { type: "string", short: "b" },
         "update-baseline": { type: "boolean" },
         "no-redact": { type: "boolean" },
+        "wall-of-shame": { type: "boolean" },
+        limit: { type: "string" },
+        since: { type: "string" },
+        author: { type: "string" },
+        branch: { type: "string" },
         timeout: { type: "string" },
         settle: { type: "string" },
         "allow-domain": { type: "string", multiple: true },
@@ -390,6 +402,42 @@ async function main(argv: string[]): Promise<number> {
 
   // --- scan ---
   const target = positionals[1];
+
+  if (values["wall-of-shame"]) {
+    const limitNum = values.limit !== undefined ? Number(values.limit) : 200;
+    if (!Number.isFinite(limitNum) || limitNum <= 0 || !Number.isInteger(limitNum)) {
+      process.stderr.write("--limit must be a positive integer\n");
+      return 64;
+    }
+    try {
+      const report = await runWallOfShame({
+        target,
+        cwd: process.cwd(),
+        ref: values.branch,
+        limit: limitNum,
+        since: values.since,
+        author: values.author,
+        blockThreshold: (failOn as Severity | undefined) ?? "high",
+        configPath: values.config,
+        noConfig: Boolean(values["no-config"]),
+      });
+
+      if (values.json) {
+        writeOrPrint(renderJson(report), values.out, "JSON wall-of-shame report");
+      } else {
+        process.stdout.write(
+          renderWallOfShameReport(report, { color, ascii, limit: values.all ? 0 : 15 }) + "\n",
+        );
+      }
+
+      if (failOn && report.blockedCommits > 0) return 2;
+      return 0;
+    } catch (e) {
+      process.stderr.write(`canarywire: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
   let demoHome: string | undefined;
   try {
     if (values.demo) demoHome = createDemoHome();
