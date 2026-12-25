@@ -16,7 +16,7 @@
 
 <br />
 
-> **Interactive Companion Game**: Want to hunt hidden Unicode Tags, RFC 8785 MCP rug-pulls, lazy `tools/call` backdoors, rogue X.509 CAs, and cross-origin SSE traps in a playable browser thriller? **[▶ Play THE LAST PROMPT (Complete 4-Case Saga · 9 Endings, zero install) →](https://zt4013.github.io/the-last-prompt/)**
+> **Interactive Companion Game**: Want to hunt hidden Unicode Tags, RFC 8785 MCP rug-pulls, lazy `tools/call` backdoors, rogue X.509 CAs, cross-origin SSE traps, and buried `--wall-of-shame` Git history exploits in a playable browser thriller? **[▶ Play THE LAST PROMPT v1.0.0 (Complete 5-Case Saga · 12 Endings, zero install) →](https://zt4013.github.io/the-last-prompt/)**
 
 <br />
 
