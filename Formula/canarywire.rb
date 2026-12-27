@@ -1,26 +1,26 @@
 class Canarywire < Formula
   desc "Little Snitch for AI agents & MCP servers (100% local, zero telemetry)"
   homepage "https://github.com/zt4013/canarywire"
-  version "2.1.0"
+  version "2.2.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-darwin-arm64.tar.gz"
-      sha256 "a4b4123838adcd5f21c7e80c7c4c3cb6df62690c2ff25244bec1d9ad99b786a8"
+      sha256 "2d8392914de34e7eafe1e32e57affbd9e13ecb1e4cd8d8c4633d92378d92b897"
     else
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-darwin-x64.tar.gz"
-      sha256 "534c7d38d760d9b7c8ee672f0705d9f69e8aab281516fa7829f00c08bf5907f2"
+      sha256 "3c0d4a2326d0c55f98ef1b73a78ddb85f4df3cd5d23f9c3cc77497ad466108a9"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-linux-arm64.tar.gz"
-      sha256 "1c1247a3747b8f01b052c3f52622a009b825fc35b473214e5b1f6d10a44c7871"
+      sha256 "c205d736a5693b6c9316fc8d49770450cb4ca50ab4a3b2c25a2aab2908b7a257"
     else
       url "https://github.com/zt4013/canarywire/releases/download/v#{version}/canarywire-linux-x64.tar.gz"
-      sha256 "dac4a18cf34ae2ddfc28207952172782744066957b86b55b1819a1ad327b163c"
+      sha256 "b5de4fa7ea87ff32a0cb7315ce294aa7dd7692f0125cdd7ca4934e7261579232"
     end
   end
 
