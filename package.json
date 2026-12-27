@@ -1,6 +1,6 @@
 {
   "name": "canarywire",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Little Snitch for AI agents: runtime MCP firewall, outbound DLP, cross-tool taint guard, remote HTTP/SSE proxy, Ed25519 lockfiles, and hidden Unicode / secret scanner. 100% local.",
   "author": "Zerui Yang",
   "repository": {

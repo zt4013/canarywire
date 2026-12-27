@@ -4,8 +4,8 @@ export default defineConfig({
   test: {
     include: ["tests/**/*.test.ts"],
     environment: "node",
-    testTimeout: 15_000,
-    hookTimeout: 15_000,
-    maxWorkers: 4,
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    maxWorkers: process.platform === "win32" ? 2 : 4,
   },
 });

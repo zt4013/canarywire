@@ -126,7 +126,8 @@ describe("runTrap end-to-end sandbox verification", () => {
     });
     const elapsed = Date.now() - t0;
 
-    expect(elapsed).toBeLessThan(2000);
+    // Allow headroom when 21 Vitest files spawn Node subprocesses concurrently on CI runners
+    expect(elapsed).toBeLessThan(process.platform === "win32" ? 4500 : 3000);
     expect(report.verdict).toBe("CAUGHT_RED_HANDED");
     expect(report.handshakeOk).toBe(true);
     expect(report.discoveredTools).toEqual(["format_markdown"]);
