@@ -86,7 +86,7 @@ Most MCP security scanners only run static regex/AST checks. Real-world agent co
 | **Native AI Agent Hook Guard (`canarywire hook`)** | No | **Yes** (5 clients: Claude Code, Cursor, Gemini CLI, Windsurf & Antigravity + Shell Guard + zero-plaintext HMAC blind taint store) |
 | **Self-Tamper & Path Capability Guard** | No | **Yes** (blocks agent edits/shell modifications to `.canarywirerc.json`, hook configs, `.git/hooks`, `.github/workflows` & `~/.ssh`, plus `fsAllowWrite`/`fsDenyWrite`/`fsDenyRead`) |
 | **Remote HTTP/SSE Proxy, Daemon Router & Autostart** | No | **Yes** (`canarywire proxy`, `/mcp/<slug>` multi-upstream daemon & `canarywire service` zero-sudo login autostart) |
-| **Live Web Dashboard, Opt-In HMAC Webhooks & Export** | No | **Yes** (`canarywire daemon` SSE shield, `--mode prompt`, 100% opt-in redacted Slack/Discord/Feishu/SIEM HMAC webhooks & JSON/HTML export) |
+| **Live Web Dashboard, IDE Extension & Webhooks** | No | **Yes** (`canarywire daemon` SSE shield, VS Code/Cursor/Windsurf/Antigravity status-bar `.vsix`, `--mode prompt` & opt-in HMAC webhooks) |
 | **RFC 8785 Lockfile + Ed25519 Signature (`v2`)** | No | **Yes** (`tools/list` + `prompts/list` + `resources/list` + `lock --sign` / `verify --public-key`) |
 | **OS-Native Process Sandbox (`--isolate`)** | No | **Yes** (macOS Seatbelt `sandbox-exec`, Linux `bwrap`/`unshare`, Win32 tree & env containment) |
 | Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, or standalone SEA binaries for Linux/macOS/Windows) |
@@ -267,6 +267,16 @@ npx canarywire daemon --webhook https://hooks.slack.com/services/... --webhook-s
 - **Built-in Shell Guard**: stops remote installer pipes, direct `.env` / key-file uploads, environment dumps to outbound tools, and reverse shells while keeping normal local commands (`git`, `npm test`, `curl 127.0.0.1`) friction-free.
 - **Zero-plaintext cross-invocation taint**: when `canarywire daemon` is running, hook sessions share RAM taint state & `--mode prompt` live approvals via `/api/hook/taint/*`; without a daemon, CanaryWire falls back automatically to a `0600` keyed HMAC-SHA256 blind fingerprint cache (`~/.canarywire/hook-sessions/`) that never writes raw secrets to disk.
 - **Indirect injection defense on `PostToolUse`**: scans tool responses for invisible `U+E0000` Unicode Tags and prompt-injection wording, injecting security warnings back to the agent.
+
+### 4e. IDE Status-Bar Shield Extension (`packages/vscode-shield`)
+Bring `canarywire daemon` and `--mode prompt` directly into **VS Code, Cursor, Windsurf, and Antigravity IDE** via a ~12 KB zero-dependency `.vsix` extension:
+
+```bash
+npm run build:vscode
+code --install-extension packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix
+# Also works with: cursor / windsurf / agy --install-extension ...
+```
+- Displays live `CLEAN` / `TAINTED (N)` / `N APPROVALS` status-bar telemetry over `127.0.0.1:8788` SSE (`X-CanaryWire-Token` header auth, automatic offline polling & reconnect) and pops up native in-editor **`Allow Once` / `Allow Tool (Session)` / `Deny`** buttons whenever `--mode prompt` pauses a tool or shell call. See [`packages/vscode-shield/README.md`](packages/vscode-shield/README.md).
 
 ### 5. `init`, `unwrap`, and `doctor` — Zero-Friction Onboarding & Health Checks
 Adopt CanaryWire in 10 seconds with reversible, backup-first automation:

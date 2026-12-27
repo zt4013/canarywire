@@ -13,6 +13,9 @@
 ### Phase 2.2C — 100% Opt-In Redacted HMAC-Signed Alert Webhooks — ✅ Implemented
 - **Zero-Telemetry-by-Default Alert Dispatcher (`src/sandbox/webhook.ts`)**: strictly disabled unless `--webhook <https-url>` or `alerts.webhooks` is explicitly configured; enforces HTTPS on remote endpoints, applies secondary secret & `$HOME` scrubbing, auto-formats Slack Block Kit / Discord Embeds / Feishu Cards / Generic SIEM JSON, signs payloads with `X-CanaryWire-Signature` (`HMAC-SHA256`), and enforces 60s deduplication + rate limiting.
 
+### Phase 2.2D — Universal IDE Status-Bar Shield Extension (`packages/vscode-shield`) — ✅ Implemented
+- **Zero-Dependency ~12 KB `.vsix` Extension (`packages/vscode-shield/`, `scripts/build-vscode.mjs`)**: auto-discovers `~/.canarywire/daemon.json` (`0600`), streams real-time session taint & security events over `127.0.0.1:8788/api/stream` (`X-CanaryWire-Token`), renders live `CLEAN` / `TAINTED` / `APPROVALS` status-bar badges across **VS Code, Cursor, Windsurf, and Antigravity IDE**, and resolves `--mode prompt` pauses (`Allow Once`, `Allow Tool (Session)`, `Deny`) natively inside the editor.
+
 ---
 
 ## Milestone: `v2.1.0` (Full-Stack AI Agent Runtime Firewall) — ✅ Implemented

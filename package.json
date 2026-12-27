@@ -27,6 +27,7 @@
   "scripts": {
     "build": "tsup",
     "build:sea": "node scripts/build-sea.mjs",
+    "build:vscode": "node scripts/build-vscode.mjs",
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

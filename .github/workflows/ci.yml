@@ -50,6 +50,9 @@ jobs:
       - name: Build single-file CLI
         run: npm run build
 
+      - name: Build IDE Shield VSIX
+        run: npm run build:vscode
+
       - name: Smoke test scan --demo
         run: node dist/cli.js scan --demo --ascii
 

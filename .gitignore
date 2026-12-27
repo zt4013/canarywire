@@ -11,5 +11,7 @@ video/public/audio/
 .tmp.driveupload/
 .tmp.drivedownload/
 x-assets/
-X_ARTICLE_V040.md
-X_ARTICLE_V070_CHRISTMAS.md
+X_ARTICLE_*.md
+packages/vscode-shield/out/
+*.vsix
+canarywire-*.zip

@@ -1,0 +1,93 @@
+{
+  "name": "canarywire-vscode-shield",
+  "displayName": "CanaryWire Live Shield",
+  "description": "Little Snitch status bar & real-time --mode prompt tool approval popups for AI coding agents (VS Code, Cursor, Windsurf, Antigravity). 100% local, zero telemetry.",
+  "version": "2.2.0",
+  "publisher": "zt4013",
+  "author": {
+    "name": "Zerui Yang (@Alexriyp)",
+    "url": "https://github.com/zt4013/canarywire"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zt4013/canarywire.git",
+    "directory": "packages/vscode-shield"
+  },
+  "homepage": "https://github.com/zt4013/canarywire#readme",
+  "bugs": {
+    "url": "https://github.com/zt4013/canarywire/issues"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other",
+    "Linters",
+    "Debuggers"
+  ],
+  "keywords": [
+    "mcp",
+    "ai-agent",
+    "security",
+    "firewall",
+    "dlp",
+    "claude",
+    "cursor",
+    "windsurf",
+    "antigravity"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "canarywire.menu",
+        "title": "CanaryWire: Open Live Shield Control Menu"
+      },
+      {
+        "command": "canarywire.reviewApprovals",
+        "title": "CanaryWire: Review Pending Tool Approvals (--mode prompt)"
+      },
+      {
+        "command": "canarywire.openDashboard",
+        "title": "CanaryWire: Open Live Shield Web Dashboard"
+      },
+      {
+        "command": "canarywire.startDaemon",
+        "title": "CanaryWire: Start Local Live Shield Daemon"
+      },
+      {
+        "command": "canarywire.showLogs",
+        "title": "CanaryWire: Show Live Security Event Log"
+      }
+    ],
+    "configuration": {
+      "title": "CanaryWire Live Shield",
+      "properties": {
+        "canarywire.daemonStatePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom path to daemon.json (defaults to ~/.canarywire/daemon.json)."
+        },
+        "canarywire.daemonUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit CanaryWire daemon URL override (e.g. http://127.0.0.1:8788)."
+        },
+        "canarywire.promptNotifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pop up native IDE notifications with Allow Once / Allow Session / Deny buttons when --mode prompt pauses an AI tool call."
+        },
+        "canarywire.blockNotifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show non-intrusive IDE warning toast when CanaryWire blocks a critical/high threat."
+        }
+      }
+    }
+  }
+}

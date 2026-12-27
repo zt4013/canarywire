@@ -92,6 +92,22 @@ jobs:
     needs: build-binary
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build IDE Shield VSIX
+        run: |
+          npm ci
+          npm run build:vscode
+          mkdir -p release-assets
+          cp packages/vscode-shield/canarywire-vscode-shield-*.vsix release-assets/
+
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
