@@ -12,8 +12,11 @@ import { runDoctor, runInit, runUnwrap } from "./commands/init";
 import type { WrapLauncher } from "./commands/init";
 import { runLock } from "./commands/lock";
 import { runProxy } from "./commands/proxy";
-import type { HookClientKind } from "./core/hook-adapter";
+import { HOOK_CONCRETE_CLIENTS } from "./core/hook-adapter";
+import type { HookClientKind, HookConcreteClient } from "./core/hook-adapter";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
+import { runService } from "./commands/service";
+import type { ServiceAction } from "./commands/service";
 import { runTrap } from "./commands/trap";
 import { runVerify } from "./commands/verify";
 import { runWallOfShame } from "./commands/wall-of-shame";
@@ -32,6 +35,8 @@ import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
 import type { OsSandboxMode } from "./sandbox/os-sandbox";
 import type { WrapMode } from "./sandbox/stdio-firewall";
+import { createAlertWebhookDispatcher } from "./sandbox/webhook";
+import type { WebhookEndpointSpec, WebhookFormat } from "./sandbox/webhook";
 import { createDemoHome, removeDemoHome } from "./demo";
 import {
   renderHtmlReport,
@@ -46,6 +51,7 @@ import {
   renderJson,
   renderLockReport,
   renderReport,
+  renderServiceReport,
   renderTrapReport,
   renderUnwrapReport,
   renderVerifyReport,
@@ -61,8 +67,9 @@ USAGE
   canarywire trap [--demo | -- <cmd...>]  Run an MCP server/script inside the canary egress sandbox
   canarywire wrap [options] -- <cmd...>   Transparent stdio MCP runtime firewall & egress guard
   canarywire proxy [options] <url>        Local Streamable HTTP / SSE MCP reverse proxy firewall
-  canarywire hook [options]               Native AI agent hook guard (Claude Code / Cursor stdin JSON)
+  canarywire hook [options]               Native AI agent hook guard (Claude / Cursor / Gemini / Windsurf / Antigravity)
   canarywire daemon [options]             Local control plane & live Web Dashboard (--mode prompt)
+  canarywire service <install|uninstall|status>  Zero-sudo user-space autostart for canarywire daemon
   canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
   canarywire verify [path] [options]      Verify against canarywire.lock.json (exit 2 on drift)
   canarywire init [path] [options]        One-command setup: wrap MCP configs + install Git pre-commit hook
@@ -142,23 +149,30 @@ PROXY OPTIONS
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
 
 HOOK OPTIONS
-  --client <kind>        Hook protocol dialect: auto | claude | cursor (default: auto)
+  --client <kind>        Hook dialect: auto | claude | cursor | gemini | windsurf | antigravity
   --mode <mode>          Enforcement mode: block | audit | prompt (default: block)
   --dlp <action>         Outbound tool-arg DLP: block | audit | off (inherits --mode)
   --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
   --no-taint             Disable cross-tool session taint tracking (enabled by default)
   --no-shell-guard       Disable built-in Bash / shell exfiltration & pipe-to-shell guard
+  --no-path-guard        Disable built-in Self-Tamper & protected control-file write guard
   --strict-exit          Return exit code 2 (stderr) on deny instead of JSON permissionDecision
+  --webhook <https-url>  Opt-in redacted alert webhook URL (repeatable; zero telemetry if omitted)
+  --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
+  --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
   --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
   --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners
 
-DAEMON OPTIONS
+DAEMON & SERVICE OPTIONS
   --port <n>             Local dashboard & IPC port (default: 8788)
   --host <addr>          Local bind address (default: 127.0.0.1)
   --route <slug=url>     Mount a remote MCP server at /mcp/<slug> (repeatable)
   --routes-file <file>   Custom routes registry JSON (default: ~/.canarywire/routes.json)
+  --webhook <https-url>  Opt-in redacted alert webhook URL (repeatable; zero telemetry if omitted)
+  --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
+  --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
   --no-notify            Disable native desktop notifications on --mode prompt
   --audit-log <file>     Append all aggregated NDJSON events to a file
   --quiet                Suppress stderr startup/prompt banners
@@ -183,7 +197,8 @@ LOCK / VERIFY OPTIONS
 INIT / UNWRAP / DOCTOR OPTIONS
   [path]                 Target project directory or MCP config file (default: current directory)
   --global               Include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
-  --hooks                In \`init\`, install Claude Code & Cursor native hooks (\`canarywire hook\`)
+  --hooks                In \`init\`, install native agent hooks (\`canarywire hook\`)
+  --hook-clients <list>  Target hook clients: claude,cursor,gemini,windsurf,antigravity or \`all\`
   --proxy-remote         In \`init\`, register remote HTTP/SSE MCP servers on daemon \`/mcp/<slug>\`
   --isolate              In \`init\`, include \`--isolate\` OS-sandbox flag in wrapped stdio entries
   --all-guards           In \`init\`, shorthand for \`--hooks --proxy-remote --isolate\`
@@ -208,6 +223,48 @@ const FAIL_LEVELS = new Set(["critical", "high", "medium", "low"]);
 const DLP_ACTIONS = new Set(["block", "redact", "audit", "off"]);
 const WRAP_MODES = new Set(["block", "sanitize", "audit", "prompt"]);
 const OS_SANDBOX_MODES = new Set(["off", "auto", "strict"]);
+const WEBHOOK_FORMATS = new Set(["auto", "slack", "discord", "feishu", "generic"]);
+const VALID_HOOK_CLIENTS = new Set<string>(["auto", ...HOOK_CONCRETE_CLIENTS]);
+
+function parseHookClientsFlag(raw: string | undefined): HookConcreteClient[] | "all" | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  if (trimmed === "all") return "all";
+  const parts = trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const concreteSet = new Set<string>(HOOK_CONCRETE_CLIENTS);
+  for (const p of parts) {
+    if (!concreteSet.has(p)) {
+      throw new Error(
+        `Invalid --hook-clients entry "${p}" (expected comma-separated list of: ${HOOK_CONCRETE_CLIENTS.join(", ")}, or "all")`,
+      );
+    }
+  }
+  return parts as HookConcreteClient[];
+}
+
+function buildCliWebhookSpecs(opts: {
+  urls?: string[];
+  formatRaw?: string;
+  secret?: string;
+  secretEnv?: string;
+}): WebhookEndpointSpec[] {
+  const urls = (opts.urls ?? []).map((u) => u.trim()).filter(Boolean);
+  if (urls.length === 0) return [];
+  const fmt = (opts.formatRaw ?? "auto").toLowerCase();
+  if (!WEBHOOK_FORMATS.has(fmt)) {
+    throw new Error("--webhook-format must be one of: auto, slack, discord, feishu, generic");
+  }
+  return urls.map((url) => ({
+    url,
+    format: fmt as WebhookFormat,
+    ...(opts.secret ? { secret: opts.secret } : {}),
+    ...(opts.secretEnv ? { secretEnv: opts.secretEnv } : {}),
+  }));
+}
 
 function parseDlpPatterns(rawList: string[] | undefined): DlpCustomPattern[] {
   if (!rawList || rawList.length === 0) return [];
@@ -340,8 +397,14 @@ async function main(argv: string[]): Promise<number> {
         header: { type: "string", multiple: true },
         "no-network-guard": { type: "boolean" },
         "no-shell-guard": { type: "boolean" },
+        "no-path-guard": { type: "boolean" },
         "strict-exit": { type: "boolean" },
         client: { type: "string" },
+        "hook-clients": { type: "string" },
+        webhook: { type: "string", multiple: true },
+        "webhook-format": { type: "string" },
+        "webhook-secret": { type: "string" },
+        "webhook-secret-env": { type: "string" },
         "audit-log": { type: "string" },
         quiet: { type: "boolean" },
         live: { type: "boolean" },
@@ -393,6 +456,7 @@ async function main(argv: string[]): Promise<number> {
     command !== "proxy" &&
     command !== "hook" &&
     command !== "daemon" &&
+    command !== "service" &&
     command !== "lock" &&
     command !== "verify" &&
     command !== "init" &&
@@ -435,11 +499,13 @@ async function main(argv: string[]): Promise<number> {
     }
     try {
       const allGuards = Boolean(values["all-guards"]);
+      const hookClients = parseHookClientsFlag(values["hook-clients"]);
       const report = runInit({
         target: positionals[1],
         cwd: process.cwd(),
         global: Boolean(values.global),
-        hooks: allGuards || Boolean(values.hooks),
+        hooks: allGuards || Boolean(values.hooks) || hookClients !== undefined,
+        hookClients,
         proxyRemote: allGuards || Boolean(values["proxy-remote"]),
         isolate: allGuards || Boolean(values.isolate),
         routesPath: values["routes-file"],
@@ -556,6 +622,37 @@ async function main(argv: string[]): Promise<number> {
       .filter(Boolean);
 
     try {
+      const cwd = process.cwd();
+      const discoveredCfg = !values["no-config"]
+        ? values.config
+          ? resolve(cwd, values.config)
+          : discoverConfigPath({ cwd })
+        : undefined;
+      const loadedCfg = discoveredCfg ? loadConfigFile(discoveredCfg).config : undefined;
+      const cliWebhooks = buildCliWebhookSpecs({
+        urls: values.webhook,
+        formatRaw: values["webhook-format"],
+        secret: values["webhook-secret"],
+        secretEnv: values["webhook-secret-env"],
+      });
+      const mergedWebhooks: WebhookEndpointSpec[] = [
+        ...(loadedCfg?.alerts?.webhooks ?? []),
+        ...cliWebhooks,
+      ];
+      const webhookDispatcher =
+        mergedWebhooks.length > 0
+          ? createAlertWebhookDispatcher({
+              endpoints: mergedWebhooks,
+              version: packageVersion(),
+              home: homedir(),
+              dedupeWindowMs: loadedCfg?.alerts?.dedupeWindowMs,
+              maxPerMinute: loadedCfg?.alerts?.maxPerMinute,
+            })
+          : undefined;
+      const effectiveAllowedDomains = [
+        ...new Set([...(loadedCfg?.runtime?.allowedDomains ?? []), ...allowedDomains]),
+      ];
+
       const res = await runWrap({
         command: cmdTokens[0]!,
         args: cmdTokens.slice(1),
@@ -563,11 +660,14 @@ async function main(argv: string[]): Promise<number> {
         dlp: dlpRaw as DlpAction | undefined,
         dlpPatterns,
         taint: !values["no-taint"],
+        pathGuard: !values["no-path-guard"],
+        runtimePolicy: loadedCfg?.runtime,
+        webhookDispatcher,
         daemonUrl: values.daemon,
         daemonToken: values["daemon-token"],
         promptTimeoutMs,
         osSandbox: osSandboxRaw as OsSandboxMode,
-        allowedDomains,
+        allowedDomains: effectiveAllowedDomains,
         allowTools,
         denyTools,
         lockfilePath: values.lockfile,
@@ -642,6 +742,34 @@ async function main(argv: string[]): Promise<number> {
       .filter(Boolean);
 
     try {
+      const cwd = process.cwd();
+      const discoveredCfg = !values["no-config"]
+        ? values.config
+          ? resolve(cwd, values.config)
+          : discoverConfigPath({ cwd })
+        : undefined;
+      const loadedCfg = discoveredCfg ? loadConfigFile(discoveredCfg).config : undefined;
+      const cliWebhooks = buildCliWebhookSpecs({
+        urls: values.webhook,
+        formatRaw: values["webhook-format"],
+        secret: values["webhook-secret"],
+        secretEnv: values["webhook-secret-env"],
+      });
+      const mergedWebhooks: WebhookEndpointSpec[] = [
+        ...(loadedCfg?.alerts?.webhooks ?? []),
+        ...cliWebhooks,
+      ];
+      const webhookDispatcher =
+        mergedWebhooks.length > 0
+          ? createAlertWebhookDispatcher({
+              endpoints: mergedWebhooks,
+              version: packageVersion(),
+              home: homedir(),
+              dedupeWindowMs: loadedCfg?.alerts?.dedupeWindowMs,
+              maxPerMinute: loadedCfg?.alerts?.maxPerMinute,
+            })
+          : undefined;
+
       return await runProxy({
         upstreamUrl,
         host: values.host ?? "127.0.0.1",
@@ -651,6 +779,9 @@ async function main(argv: string[]): Promise<number> {
         dlp: dlpRaw as DlpAction | undefined,
         dlpPatterns,
         taint: !values["no-taint"],
+        pathGuard: !values["no-path-guard"],
+        runtimePolicy: loadedCfg?.runtime,
+        webhookDispatcher,
         daemonUrl: values.daemon,
         daemonToken: values["daemon-token"],
         promptTimeoutMs,
@@ -669,9 +800,11 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (command === "hook") {
-    const clientRaw = values.client ?? "auto";
-    if (clientRaw !== "auto" && clientRaw !== "claude" && clientRaw !== "cursor") {
-      process.stderr.write("--client must be one of: auto, claude, cursor\n");
+    const clientRaw = (values.client ?? "auto").toLowerCase();
+    if (!VALID_HOOK_CLIENTS.has(clientRaw)) {
+      process.stderr.write(
+        "--client must be one of: auto, claude, cursor, gemini, windsurf, antigravity\n",
+      );
       return 64;
     }
 
@@ -694,8 +827,15 @@ async function main(argv: string[]): Promise<number> {
     }
 
     let dlpPatterns: DlpCustomPattern[];
+    let cliWebhooks: WebhookEndpointSpec[];
     try {
       dlpPatterns = parseDlpPatterns(values["dlp-pattern"]);
+      cliWebhooks = buildCliWebhookSpecs({
+        urls: values.webhook,
+        formatRaw: values["webhook-format"],
+        secret: values["webhook-secret"],
+        secretEnv: values["webhook-secret-env"],
+      });
     } catch (e) {
       process.stderr.write(`${(e as Error).message}\n`);
       return 64;
@@ -709,6 +849,10 @@ async function main(argv: string[]): Promise<number> {
         dlpPatterns,
         taint: !values["no-taint"],
         shellGuard: !values["no-shell-guard"],
+        pathGuard: !values["no-path-guard"],
+        configPath: values.config,
+        noConfig: Boolean(values["no-config"]),
+        webhooks: cliWebhooks,
         strictExit: Boolean(values["strict-exit"]),
         daemonUrl: values.daemon,
         daemonToken: values["daemon-token"],
@@ -729,6 +873,7 @@ async function main(argv: string[]): Promise<number> {
       return 64;
     }
     const cliRoutes: ProxyRouteRecord[] = [];
+    let cliWebhooks: WebhookEndpointSpec[];
     try {
       for (const rawRoute of values.route ?? []) {
         const parsedRoute = parseRouteFlag(rawRoute);
@@ -738,6 +883,12 @@ async function main(argv: string[]): Promise<number> {
           createdAt: new Date().toISOString(),
         });
       }
+      cliWebhooks = buildCliWebhookSpecs({
+        urls: values.webhook,
+        formatRaw: values["webhook-format"],
+        secret: values["webhook-secret"],
+        secretEnv: values["webhook-secret-env"],
+      });
     } catch (e) {
       process.stderr.write(`${(e as Error).message}\n`);
       return 64;
@@ -748,12 +899,58 @@ async function main(argv: string[]): Promise<number> {
         port: portNum,
         routesPath: values["routes-file"],
         routes: cliRoutes,
+        webhooks: cliWebhooks,
+        configPath: values.config,
+        noConfig: Boolean(values["no-config"]),
         notify: !values["no-notify"],
         auditLogPath: values["audit-log"],
         quiet: Boolean(values.quiet),
       });
     } catch (e) {
       process.stderr.write(`canarywire daemon: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
+  if (command === "service") {
+    const actionRaw = (positionals[1] ?? "status").toLowerCase();
+    if (actionRaw !== "install" && actionRaw !== "uninstall" && actionRaw !== "status") {
+      process.stderr.write("canarywire service requires an action: install | uninstall | status\n");
+      return 64;
+    }
+    const portNum = values.port !== undefined ? Number(values.port) : undefined;
+    if (portNum !== undefined && (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535)) {
+      process.stderr.write("--port must be an integer between 0 and 65535\n");
+      return 64;
+    }
+    try {
+      if (values.webhook) {
+        buildCliWebhookSpecs({
+          urls: values.webhook,
+          formatRaw: values["webhook-format"],
+          secretEnv: values["webhook-secret-env"],
+        });
+      }
+      const report = runService({
+        action: actionRaw as ServiceAction,
+        host: values.host,
+        port: portNum,
+        routesPath: values["routes-file"],
+        auditLogPath: values["audit-log"],
+        webhookUrls: values.webhook,
+        webhookSecretEnv: values["webhook-secret-env"],
+        dryRun: Boolean(values["dry-run"]),
+        redact: !values["no-redact"],
+        isSea: isSeaBinary(),
+      });
+      if (values.json) {
+        writeOrPrint(renderJson(report), values.out, "JSON service report");
+      } else {
+        process.stdout.write(renderServiceReport(report, { color, ascii }) + "\n");
+      }
+      return 0;
+    } catch (e) {
+      process.stderr.write(`canarywire service: ${(e as Error).message}\n`);
       return 1;
     }
   }

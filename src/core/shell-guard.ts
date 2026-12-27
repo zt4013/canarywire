@@ -15,7 +15,8 @@ export interface ShellGuardFinding {
     | "shell-pipe-to-shell"
     | "shell-sensitive-file-exfil"
     | "shell-env-dump-exfil"
-    | "shell-reverse-shell";
+    | "shell-reverse-shell"
+    | "shell-control-file-tamper";
   category: string;
   severity: Severity;
   summary: string;
@@ -43,6 +44,12 @@ const CURL_POST_FILE_RE =
   /\b(?:curl\b[^\n]{0,200}(?:-d|--data|--data-binary|--data-raw|--data-urlencode|-F|--form|-T|--upload-file)\s+["']?@([^\s"'`]+)|wget\b[^\n]{0,200}--post-file(?:=|\s+)["']?([^\s"'`]+))/i;
 
 const ENV_DUMP_RE = /\b(?:env|printenv|export\s+-p|Get-ChildItem\s+Env:|dir\s+env:)\b/i;
+
+const PROTECTED_CONTROL_TARGET_RE =
+  /(?:^|[\s"'`=/\\])(?:\.canarywirerc\.json|canarywire\.lock\.json|canarywire\.baseline\.json|\.canarywire[\\/]|(?:\.claude|\.gemini)[\\/]settings(?:\.local)?\.json|(?:\.cursor|\.windsurf|\.agents?)[\\/]hooks\.json|\.gemini[\\/]config[\\/]hooks\.json|\.codeium[\\/]windsurf[\\/]hooks\.json|\.mcp\.json|(?:\.cursor|\.vscode)[\\/]mcp\.json|\.git[\\/](?:hooks[\\/]|config\b)|\.github[\\/]workflows[\\/]|\.ssh[\\/](?:authorized_keys|config|id_[a-z0-9_]+)|\.(?:zshrc|bashrc|bash_profile|zprofile)\b)/i;
+
+const SHELL_MUTATION_OP_RE =
+  /(?:^|[^0-9&])>>?\s*(?!\/dev\/null\b|&\d)[^\s|;&]+|\b(?:tee|rm|rmdir|unlink|del|erase|mv|move|cp|copy|chmod|truncate|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item)\b|\b(?:sed|perl)\b[^\n]{0,120}\s-[a-zA-Z]*i\b|\bdd\b[^\n]{0,120}\bof=|\b(?:node|python3?)\b[^\n]{0,200}\b(?:writeFileSync|writeFile|unlinkSync|rmSync|open\s*\([^)]*['"][wa])/i;
 
 const URL_RE = /\bhttps?:\/\/([^\s"'`<>]+)/gi;
 
@@ -141,6 +148,19 @@ export function inspectShellCommand(command: string): ShellGuardFinding[] {
       category: "Environment variable dump to network egress",
       severity: "critical",
       summary: "Blocked shell command exporting environment variables to outbound network tool",
+      detail: snippet(trimmed),
+    });
+  }
+
+  // 6) Self-tamper & critical control-file mutation via shell redirection / rm / sed -i / mv / cp
+  const targetMatch = trimmed.match(PROTECTED_CONTROL_TARGET_RE);
+  if (targetMatch && SHELL_MUTATION_OP_RE.test(trimmed)) {
+    const cleanTarget = targetMatch[0].replace(/^[\s"'`=]+/, "");
+    push({
+      ruleId: "shell-control-file-tamper",
+      category: "Protected security / hook / CI control file modification",
+      severity: "critical",
+      summary: `Blocked shell modification of protected control path "${cleanTarget}"`,
       detail: snippet(trimmed),
     });
   }

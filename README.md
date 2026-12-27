@@ -83,9 +83,10 @@ Most MCP security scanners only run static regex/AST checks. Real-world agent co
 | **Ephemeral X.509 v3 CA + Local MITM Kill-Switch** | No | **Yes** (pure `node:crypto` ECDSA P-256, zero sudo, `451` outbound block) |
 | **Multi-encoding Exfiltration Detection** | No | **Yes** (plaintext, **all 3 Base64 byte offsets**, RFC 1035 DNS hex, URL-encoded) |
 | **Outbound Tool-Arg DLP & Split-Exfil Taint Guard** | No | **Yes** (blocks/redacts keys, DB URIs, JWTs & `.env`/PEM taint across plain, Base64/URL/Hex, reversed, ROT13, gzip-Base64 & multi-call split chunks) |
-| **Native AI Agent Hook Guard (`canarywire hook`)** | No | **Yes** (Claude Code & Cursor built-in Bash/Read/Write hooks + Shell Guard + zero-plaintext HMAC blind taint store) |
-| **Remote HTTP/SSE Proxy & Daemon Multi-Route Router** | No | **Yes** (`canarywire proxy` & single-daemon `/mcp/<slug>` multi-upstream routing with SSRF guard) |
-| **Live Web Dashboard, Alerts & Audit Export** | No | **Yes** (`canarywire daemon` localhost SSE shield, `--mode prompt` fail-closed queue, OS/Web notifications & JSON/HTML export) |
+| **Native AI Agent Hook Guard (`canarywire hook`)** | No | **Yes** (5 clients: Claude Code, Cursor, Gemini CLI, Windsurf & Antigravity + Shell Guard + zero-plaintext HMAC blind taint store) |
+| **Self-Tamper & Path Capability Guard** | No | **Yes** (blocks agent edits/shell modifications to `.canarywirerc.json`, hook configs, `.git/hooks`, `.github/workflows` & `~/.ssh`, plus `fsAllowWrite`/`fsDenyWrite`/`fsDenyRead`) |
+| **Remote HTTP/SSE Proxy, Daemon Router & Autostart** | No | **Yes** (`canarywire proxy`, `/mcp/<slug>` multi-upstream daemon & `canarywire service` zero-sudo login autostart) |
+| **Live Web Dashboard, Opt-In HMAC Webhooks & Export** | No | **Yes** (`canarywire daemon` SSE shield, `--mode prompt`, 100% opt-in redacted Slack/Discord/Feishu/SIEM HMAC webhooks & JSON/HTML export) |
 | **RFC 8785 Lockfile + Ed25519 Signature (`v2`)** | No | **Yes** (`tools/list` + `prompts/list` + `resources/list` + `lock --sign` / `verify --public-key`) |
 | **OS-Native Process Sandbox (`--isolate`)** | No | **Yes** (macOS Seatbelt `sandbox-exec`, Linux `bwrap`/`unshare`, Win32 tree & env containment) |
 | Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, or standalone SEA binaries for Linux/macOS/Windows) |
@@ -247,16 +248,25 @@ npx canarywire wrap --mode prompt --deny-tool "delete_*" -- npx -y some-mcp
 - **Multi-upstream reverse proxy (`/mcp/<slug>`)**: mounts routes from `--route` and `~/.canarywire/routes.json` (plus dynamic `/api/routes`), strips `X-CanaryWire-Token` before upstream forwarding, and prefix-rewrites same-origin Legacy SSE endpoints automatically.
 - **Real-time Live Shield UX**: SSE Web Dashboard with active session taint radar (MCP + Hooks), mounted routes panel, live event search, one-click **JSON / strict-CSP HTML audit export** (`/api/events/export`), Browser/OS prompt notifications (`--no-notify` to disable), and fail-closed **Allow Once / Allow Tool (Session) / Deny** approvals protected by 256-bit token auth, Host DNS-rebinding checks, and Origin CSRF checks.
 
-### 4d. `hook [options]` — Native AI Agent Hook Guard (Claude Code & Cursor)
-Extend CanaryWire beyond MCP servers to guard built-in agent tools (**Bash, Read, Write, Edit, WebFetch**) in **Claude Code** (`PreToolUse` / `PostToolUse`) and **Cursor** (`beforeShellExecution` / `beforeMCPExecution` / `beforeReadFile` / `afterFileEdit`):
+### 4d. `hook [options]` & `service` — 5-Client Native Hook Guard, Self-Tamper Shield & Autostart
+Extend CanaryWire beyond MCP servers to guard built-in agent tools (**Bash, Read, Write, Edit, WebFetch**) across **5 native hook protocols** — **Claude Code** (`PreToolUse`/`PostToolUse`), **Cursor** (`beforeShellExecution`/`beforeMCPExecution`), **Gemini CLI** (`BeforeTool`/`AfterTool`), **Windsurf Cascade** (`pre_run_command`/`pre_write_code`/`pre_mcp_tool_use` with Exit `2` enforcement), and **Antigravity** (`.agents/hooks.json` strict camelCase protojson):
 
 ```bash
-# Automatically install hooks into .claude/settings.json & .cursor/hooks.json (reversible via `unwrap`)
+# Auto-detect & install hooks (or pass `--hook-clients all` to install across all 5 clients)
 npx canarywire init --hooks
+npx canarywire init --hooks --hook-clients all
+
+# Register zero-sudo user-space login autostart for `canarywire daemon` (LaunchAgent / systemd --user / Win32 HKCU)
+npx canarywire service install
+npx canarywire service status
+
+# Opt-in redacted HMAC-signed alert webhook (zero telemetry by default unless `--webhook` is set)
+npx canarywire daemon --webhook https://hooks.slack.com/services/... --webhook-secret-env CW_WEBHOOK_SECRET
 ```
-- **Built-in Shell Guard**: stops pipe-to-shell downloads, direct `.env` / key-file uploads, environment dumps to outbound tools, and reverse shells while keeping normal local commands (`git`, `npm test`, `curl 127.0.0.1`) friction-free.
+- **Self-Tamper & Path Capability Guard (`path-guard.ts`)**: prevents prompt-injected agents from modifying `.canarywirerc.json`, `canarywire.lock.json`, agent hook/MCP configs, `.git/hooks/**`, `.github/workflows/**`, `~/.ssh/**`, or shell profiles via structured file tools (`-32005`) or shell redirection / `rm` / `sed -i`, plus configurable `runtime.fsAllowWrite` / `fsDenyWrite` / `fsDenyRead` globs.
+- **Built-in Shell Guard**: stops remote installer pipes, direct `.env` / key-file uploads, environment dumps to outbound tools, and reverse shells while keeping normal local commands (`git`, `npm test`, `curl 127.0.0.1`) friction-free.
 - **Zero-plaintext cross-invocation taint**: when `canarywire daemon` is running, hook sessions share RAM taint state & `--mode prompt` live approvals via `/api/hook/taint/*`; without a daemon, CanaryWire falls back automatically to a `0600` keyed HMAC-SHA256 blind fingerprint cache (`~/.canarywire/hook-sessions/`) that never writes raw secrets to disk.
-- **Indirect injection defense on `PostToolUse`**: scans tool responses for invisible `U+E0000` Unicode Tags and prompt-injection wording, injecting `additionalContext` / `agent_message` warnings back to the agent.
+- **Indirect injection defense on `PostToolUse`**: scans tool responses for invisible `U+E0000` Unicode Tags and prompt-injection wording, injecting security warnings back to the agent.
 
 ### 5. `init`, `unwrap`, and `doctor` — Zero-Friction Onboarding & Health Checks
 Adopt CanaryWire in 10 seconds with reversible, backup-first automation:
@@ -288,7 +298,7 @@ npx canarywire unwrap
 ## v2.x Stability Contract
 
 CanaryWire follows [Semantic Versioning](https://semver.org/):
-- **Stable CLI surface**: commands (`scan`, `trap`, `wrap`, `proxy`, `hook`, `daemon`, `lock`, `verify`, `init`, `unwrap`, `doctor`), documented flags, and exit codes (`0` clean · `1` runtime error · `2` threshold/drift breach · `64` invalid usage) will not break within `2.x`.
+- **Stable CLI surface**: commands (`scan`, `trap`, `wrap`, `proxy`, `hook`, `daemon`, `service`, `lock`, `verify`, `init`, `unwrap`, `doctor`), documented flags, and exit codes (`0` clean · `1` runtime error · `2` threshold/drift breach · `64` invalid usage) will not break within `2.x`.
 - **Stable file schemas**: `canarywire.lock.json` (`schemaVersion: 2`, with full backward-compatible support for `schemaVersion: 1`), `canarywire.baseline.json` (`schemaVersion: 1`), `.canarywirerc.json`, and `--json` report outputs are backward-compatible within `2.x`.
 - **Changelog & Security**: see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
 

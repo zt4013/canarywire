@@ -5,6 +5,12 @@ import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import type { DlpAction } from "../core/dlp";
 import {
+  DEFAULT_CONFIG_FILENAME,
+  discoverConfigPath,
+  loadConfigFile,
+  upsertRuntimePolicyRule,
+} from "../core/policy";
+import {
   defaultRoutesPath,
   loadRoutesFile,
   removeRoute as removePersistedRoute,
@@ -31,6 +37,8 @@ import type {
 } from "../sandbox/daemon-client";
 import { sendPromptNotification } from "../sandbox/notifier";
 import type { WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
+import { createAlertWebhookDispatcher } from "../sandbox/webhook";
+import type { AlertWebhookDispatcher, WebhookEndpointSpec } from "../sandbox/webhook";
 import { createMcpProxyHandler } from "./proxy";
 import type { McpProxyHandler } from "./proxy";
 import { packageVersion } from "./scan";
@@ -60,6 +68,13 @@ export interface DaemonOptions {
   auditLogPath?: string;
   routesPath?: string;
   routes?: ProxyRouteRecord[];
+  /** Optional explicit opt-in alert webhook endpoints (zero telemetry by default). */
+  webhooks?: WebhookEndpointSpec[];
+  webhookDispatcher?: AlertWebhookDispatcher;
+  /** Optional workspace/config path for `.canarywirerc.json` rule persistence & alert loading. */
+  cwd?: string;
+  configPath?: string;
+  noConfig?: boolean;
   /** Enable best-effort native OS desktop notification when `--mode prompt` fires (default: true unless quiet). */
   notify?: boolean;
   quiet?: boolean;
@@ -612,7 +627,7 @@ function render() {
     if (state.filter === "blocked" && ev.action !== "blocked") return false;
     if (state.filter === "taint" && ev.kind !== "taint-exfil" && ev.kind !== "taint-source") return false;
     if (state.filter === "dlp" && ev.kind !== "tool-call-dlp") return false;
-    if (state.filter === "shell" && ev.kind !== "shell-guard" && ev.kind !== "hook-output-poison") return false;
+    if (state.filter === "shell" && ev.kind !== "shell-guard" && ev.kind !== "path-guard" && ev.kind !== "hook-output-poison") return false;
     if (state.filter === "rugpull" && ev.kind !== "tools-list-rugpull" && ev.kind !== "tools-list-poison") return false;
     if (state.filter === "ssrf" && ev.kind !== "ssrf-blocked" && ev.kind !== "egress") return false;
     if (q) {
@@ -731,6 +746,35 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
   const hookTaintSessions = new Map<string, HookTaintSessionEntry>();
   const sseClients = new Set<ServerResponse>();
   const notifyEnabled = opts.notify !== undefined ? opts.notify : !opts.quiet;
+  const effectiveCwd = opts.cwd ?? process.cwd();
+  const resolvedPolicyPath =
+    opts.configPath ??
+    (opts.noConfig ? undefined : discoverConfigPath({ cwd: effectiveCwd })) ??
+    resolve(effectiveCwd, DEFAULT_CONFIG_FILENAME);
+
+  let policyAlertsCfg = undefined as ReturnType<typeof loadConfigFile>["config"]["alerts"] | undefined;
+  if (!opts.noConfig && (opts.configPath || discoverConfigPath({ cwd: effectiveCwd }))) {
+    try {
+      policyAlertsCfg = loadConfigFile(resolvedPolicyPath).config.alerts;
+    } catch {
+      /* ignore invalid optional policy during daemon startup */
+    }
+  }
+  const mergedWebhooks: WebhookEndpointSpec[] = [
+    ...(policyAlertsCfg?.webhooks ?? []),
+    ...(opts.webhooks ?? []),
+  ];
+  const activeWebhookDispatcher =
+    opts.webhookDispatcher ??
+    (mergedWebhooks.length > 0
+      ? createAlertWebhookDispatcher({
+          endpoints: mergedWebhooks,
+          version,
+          dedupeWindowMs: policyAlertsCfg?.dedupeWindowMs,
+          maxPerMinute: policyAlertsCfg?.maxPerMinute,
+        })
+      : undefined);
+
   let eventSeq = 1;
   let approvalSeq = 1;
   let boundPort = requestedPort;
@@ -798,6 +842,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
       events.push(envelope);
       if (events.length > maxEvents) events.shift();
       broadcast("event", envelope);
+
+      if (activeWebhookDispatcher?.enabled) {
+        void activeWebhookDispatcher
+          .dispatch({
+            eventId: envelope.id,
+            sessionId: sessionRec.sessionId,
+            sessionName: sessionRec.sessionName,
+            transport: sessionRec.transport,
+            event: body.event,
+          })
+          .catch(() => []);
+      }
 
       if (auditLogPath) {
         try {
@@ -1306,6 +1362,50 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
 
       if (!res.writableEnded) {
         sendJson(res, 200, result);
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/policy/rules") {
+      let body: { field?: unknown; pattern?: unknown };
+      try {
+        body = (await readJsonBody(req)) as { field?: unknown; pattern?: unknown };
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      const allowedFields = new Set([
+        "fsAllowWrite",
+        "fsDenyWrite",
+        "fsDenyRead",
+        "allowedDomains",
+        "deniedDomains",
+      ]);
+      if (
+        typeof body?.field !== "string" ||
+        !allowedFields.has(body.field) ||
+        typeof body?.pattern !== "string" ||
+        !body.pattern.trim()
+      ) {
+        sendJson(res, 400, {
+          error:
+            "field must be one of fsAllowWrite, fsDenyWrite, fsDenyRead, allowedDomains, deniedDomains and pattern must be non-empty",
+        });
+        return;
+      }
+      try {
+        const updated = upsertRuntimePolicyRule(resolvedPolicyPath, {
+          field: body.field as
+            | "fsAllowWrite"
+            | "fsDenyWrite"
+            | "fsDenyRead"
+            | "allowedDomains"
+            | "deniedDomains",
+          pattern: body.pattern,
+        });
+        sendJson(res, 200, { ok: true, ...updated });
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
       }
       return;
     }

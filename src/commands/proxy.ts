@@ -5,11 +5,13 @@ import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import type { LockedToolSnapshot } from "../core/lockfile";
+import type { RuntimePolicyConfig } from "../core/policy";
 import type { TaintSummary } from "../core/taint";
 import { DaemonClient } from "../sandbox/daemon-client";
 import type { ApprovalDecision } from "../sandbox/daemon-client";
 import { StdioMcpFirewall } from "../sandbox/stdio-firewall";
 import type { PromptApprovalRequest, WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
+import type { AlertWebhookDispatcher } from "../sandbox/webhook";
 import { loadLockedToolsForWrap } from "./wrap";
 
 /**
@@ -35,6 +37,10 @@ export interface McpProxyOptions {
   dlp?: DlpAction;
   dlpPatterns?: DlpCustomPattern[];
   taint?: boolean;
+  pathGuard?: boolean;
+  runtimePolicy?: RuntimePolicyConfig;
+  webhookDispatcher?: AlertWebhookDispatcher;
+  cwd?: string;
   daemonUrl?: string;
   daemonToken?: string;
   daemonStatePath?: string;
@@ -454,6 +460,16 @@ export function createMcpProxyHandler(opts: McpProxyOptions): McpProxyHandler {
       event: ev,
       taint: activeFirewall?.getTaintSummary(),
     });
+    if (opts.webhookDispatcher?.enabled) {
+      void opts.webhookDispatcher
+        .dispatch({
+          sessionId,
+          sessionName,
+          transport: "http-proxy",
+          event: ev,
+        })
+        .catch(() => []);
+    }
     if (auditLogPath) {
       try {
         appendFileSync(auditLogPath, JSON.stringify(ev) + "\n", "utf8");
@@ -480,6 +496,9 @@ export function createMcpProxyHandler(opts: McpProxyOptions): McpProxyHandler {
     dlp: effectiveDlp,
     dlpPatterns: opts.dlpPatterns,
     taint: opts.taint,
+    pathGuard: opts.pathGuard,
+    runtimePolicy: opts.runtimePolicy,
+    cwd: opts.cwd ?? process.cwd(),
     promptTimeoutMs: opts.promptTimeoutMs,
     requestApproval:
       opts.requestApproval ??

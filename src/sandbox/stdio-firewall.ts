@@ -4,7 +4,9 @@ import type { DlpAction, DlpCustomPattern, DlpFinding } from "../core/dlp";
 import { scanInjection } from "../core/injection";
 import { buildToolSnapshot } from "../core/lockfile";
 import type { LockedToolSnapshot } from "../core/lockfile";
+import { inspectToolPathAccess } from "../core/path-guard";
 import { matchGlob } from "../core/policy";
+import type { RuntimePolicyConfig } from "../core/policy";
 import { SessionTaintTracker } from "../core/taint";
 import type { RequestTaintContext, TaintSummary } from "../core/taint";
 import { SEVERITY_ORDER } from "../core/types";
@@ -44,6 +46,7 @@ export interface WrapAuditEvent {
     | "egress"
     | "ssrf-blocked"
     | "shell-guard"
+    | "path-guard"
     | "hook-output-poison";
   action: "blocked" | "sanitized" | "audited" | "allowed";
   severity: Severity;
@@ -70,6 +73,10 @@ export interface StdioFirewallOptions {
   dlp?: DlpAction;
   dlpPatterns?: DlpCustomPattern[];
   taint?: boolean;
+  pathGuard?: boolean;
+  runtimePolicy?: RuntimePolicyConfig;
+  cwd?: string;
+  home?: string;
   promptTimeoutMs?: number;
   requestApproval?: (req: PromptApprovalRequest) => Promise<ApprovalDecision>;
   onAudit?: (event: WrapAuditEvent) => void;
@@ -117,6 +124,10 @@ export class StdioMcpFirewall {
   private readonly dlp: DlpAction;
   private readonly dlpPatterns?: DlpCustomPattern[];
   private readonly taintEnabled: boolean;
+  private readonly pathGuardEnabled: boolean;
+  private readonly runtimePolicy?: RuntimePolicyConfig;
+  private readonly cwd?: string;
+  private readonly home?: string;
   private readonly taint = new SessionTaintTracker();
   private readonly promptTimeoutMs: number;
   private readonly requestApproval?: (req: PromptApprovalRequest) => Promise<ApprovalDecision>;
@@ -141,6 +152,10 @@ export class StdioMcpFirewall {
           : "audit");
     this.dlpPatterns = opts.dlpPatterns;
     this.taintEnabled = opts.taint !== false;
+    this.pathGuardEnabled = opts.pathGuard !== false;
+    this.runtimePolicy = opts.runtimePolicy;
+    this.cwd = opts.cwd;
+    this.home = opts.home;
     this.promptTimeoutMs = opts.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
     this.requestApproval = opts.requestApproval;
     this.onAudit = opts.onAudit;
@@ -245,6 +260,51 @@ export class StdioMcpFirewall {
             };
           }
           return {};
+        }
+      }
+
+      // Self-Tamper & Runtime Path Capability Guard
+      if ((this.pathGuardEnabled || this.runtimePolicy) && params && params["arguments"] !== undefined) {
+        const pathHits = inspectToolPathAccess(toolName, params["arguments"], {
+          cwd: this.cwd,
+          home: this.home,
+          selfTamperGuard: this.pathGuardEnabled,
+          runtimePolicy: this.runtimePolicy,
+        });
+        if (pathHits.length > 0) {
+          const hit = pathHits[0]!;
+          if (this.mode === "audit") {
+            this.emit({
+              kind: "path-guard",
+              action: "audited",
+              severity: hit.severity,
+              toolName,
+              summary: `${hit.summary} (audit mode)`,
+              detail: hit.detail,
+            });
+          } else {
+            this.emit({
+              kind: "path-guard",
+              action: "blocked",
+              severity: hit.severity,
+              toolName,
+              summary: hit.summary,
+              detail: hit.detail,
+            });
+            if (hasId) {
+              return {
+                respondToHost: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32005,
+                    message: `CanaryWire Path Guard blocked "${toolName}": ${hit.summary}`,
+                  },
+                }),
+              };
+            }
+            return {};
+          }
         }
       }
 
@@ -462,6 +522,57 @@ export class StdioMcpFirewall {
         summary: `Approved tools/call "${toolName}" (${approval})`,
         detail: reason,
       });
+    }
+
+    // 1b) Self-Tamper & Runtime Path Capability check with interactive prompt
+    if ((this.pathGuardEnabled || this.runtimePolicy) && params && params["arguments"] !== undefined) {
+      const pathHits = inspectToolPathAccess(toolName, params["arguments"], {
+        cwd: this.cwd,
+        home: this.home,
+        selfTamperGuard: this.pathGuardEnabled,
+        runtimePolicy: this.runtimePolicy,
+      });
+      if (pathHits.length > 0) {
+        const hit = pathHits[0]!;
+        const approval = await this.askPromptApproval({
+          kind: "path-guard",
+          severity: hit.severity,
+          toolName,
+          summary: `Approval required: ${hit.summary}`,
+          detail: hit.detail,
+        });
+        if (approval === "deny") {
+          this.emit({
+            kind: "path-guard",
+            action: "blocked",
+            severity: hit.severity,
+            toolName,
+            summary: `Denied ${hit.summary} (prompt)`,
+            detail: hit.detail,
+          });
+          if (hasId) {
+            return {
+              respondToHost: JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32005,
+                  message: `CanaryWire prompt denied "${toolName}": ${hit.summary}`,
+                },
+              }),
+            };
+          }
+          return {};
+        }
+        this.emit({
+          kind: "path-guard",
+          action: "allowed",
+          severity: "info",
+          toolName,
+          summary: `Approved protected path access on "${toolName}" (${approval})`,
+          detail: hit.detail,
+        });
+      }
     }
 
     let forwardLine = rawLine;

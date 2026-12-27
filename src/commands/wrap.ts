@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import type { CanaryWireLockfile, LockedToolSnapshot } from "../core/lockfile";
+import type { RuntimePolicyConfig } from "../core/policy";
 import { createEphemeralCA } from "../sandbox/ca";
 import { DaemonClient } from "../sandbox/daemon-client";
 import { prepareOsSandboxedSpawn } from "../sandbox/os-sandbox";
@@ -14,6 +15,7 @@ import type { EgressTrapServer } from "../sandbox/proxy";
 import { installShims } from "../sandbox/shims";
 import { StdioMcpFirewall } from "../sandbox/stdio-firewall";
 import type { WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
+import type { AlertWebhookDispatcher } from "../sandbox/webhook";
 
 export interface WrapOptions {
   command: string;
@@ -27,6 +29,9 @@ export interface WrapOptions {
   dlp?: DlpAction;
   dlpPatterns?: DlpCustomPattern[];
   taint?: boolean;
+  pathGuard?: boolean;
+  runtimePolicy?: RuntimePolicyConfig;
+  webhookDispatcher?: AlertWebhookDispatcher;
   daemonUrl?: string;
   daemonToken?: string;
   daemonStatePath?: string;
@@ -140,6 +145,16 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       event: ev,
       taint: activeFirewall?.getTaintSummary(),
     });
+    if (opts.webhookDispatcher?.enabled) {
+      void opts.webhookDispatcher
+        .dispatch({
+          sessionId,
+          sessionName,
+          transport: "stdio",
+          event: ev,
+        })
+        .catch(() => []);
+    }
     if (auditLogPath) {
       try {
         appendFileSync(auditLogPath, JSON.stringify(ev) + "\n", "utf8");
@@ -230,6 +245,7 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       childEnv["CANARYWIRE_TELEMETRY_FILE"] = shims.telemetryFilePath;
     }
 
+    const targetCwd = opts.cwd ?? process.cwd();
     const firewall = new StdioMcpFirewall({
       mode,
       allowTools: opts.allowTools,
@@ -238,6 +254,9 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       dlp: opts.dlp,
       dlpPatterns: opts.dlpPatterns,
       taint: opts.taint,
+      pathGuard: opts.pathGuard,
+      runtimePolicy: opts.runtimePolicy,
+      cwd: targetCwd,
       promptTimeoutMs: opts.promptTimeoutMs,
       requestApproval:
         mode === "prompt"
@@ -262,7 +281,6 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       taint: firewall.getTaintSummary(),
     });
 
-    const targetCwd = opts.cwd ?? process.cwd();
     const prepared = prepareOsSandboxedSpawn({
       mode: osSandboxMode,
       command: opts.command,

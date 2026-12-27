@@ -31,12 +31,45 @@ export interface SuppressionRule {
   expires?: string;
 }
 
+export interface RuntimePolicyConfig {
+  /** Protect CanaryWire configs, agent hooks, Git/CI hooks & ~/.ssh from agent writes (default: true). */
+  selfTamperGuard?: boolean;
+  /** Optional allowlist ceiling of POSIX path globs agents may write to. */
+  fsAllowWrite?: string[];
+  /** POSIX path globs agents are forbidden from writing to. */
+  fsDenyWrite?: string[];
+  /** POSIX path globs agents are forbidden from reading. */
+  fsDenyRead?: string[];
+  /** Allowlisted outbound domains inherited by wrap/trap. */
+  allowedDomains?: string[];
+  /** Explicitly denied outbound domains. */
+  deniedDomains?: string[];
+}
+
+export interface PolicyWebhookConfig {
+  url: string;
+  format?: "auto" | "slack" | "discord" | "feishu" | "generic";
+  minSeverity?: Severity;
+  actions?: Array<"blocked" | "sanitized" | "audited">;
+  /** Name of environment variable containing HMAC signing secret (keeps config secret-free). */
+  secretEnv?: string;
+  headers?: Record<string, string>;
+}
+
+export interface AlertsPolicyConfig {
+  webhooks?: PolicyWebhookConfig[];
+  dedupeWindowMs?: number;
+  maxPerMinute?: number;
+}
+
 export interface CanaryWireConfig {
   ignoreRules?: string[];
   ignorePaths?: string[];
   suppressions?: SuppressionRule[];
   baseline?: string;
   failOn?: Severity;
+  runtime?: RuntimePolicyConfig;
+  alerts?: AlertsPolicyConfig;
 }
 
 export interface LoadedConfig {
@@ -295,6 +328,96 @@ export function loadConfigFile(configPath: string): LoadedConfig {
     config.suppressions = rules;
   }
 
+  if (obj["runtime"] !== undefined) {
+    if (typeof obj["runtime"] !== "object" || obj["runtime"] === null || Array.isArray(obj["runtime"])) {
+      throw new Error(`invalid config ${absPath}: "runtime" must be an object`);
+    }
+    const rt = obj["runtime"] as Record<string, unknown>;
+    const runtimeCfg: RuntimePolicyConfig = {};
+    if (rt["selfTamperGuard"] !== undefined) {
+      if (typeof rt["selfTamperGuard"] !== "boolean") {
+        throw new Error(`invalid config ${absPath}: "runtime.selfTamperGuard" must be a boolean`);
+      }
+      runtimeCfg.selfTamperGuard = rt["selfTamperGuard"];
+    }
+    for (const key of ["fsAllowWrite", "fsDenyWrite", "fsDenyRead", "allowedDomains", "deniedDomains"] as const) {
+      if (rt[key] !== undefined) {
+        if (!Array.isArray(rt[key]) || !(rt[key] as unknown[]).every((v) => typeof v === "string")) {
+          throw new Error(`invalid config ${absPath}: "runtime.${key}" must be an array of strings`);
+        }
+        runtimeCfg[key] = (rt[key] as string[]).map((s) => s.trim()).filter(Boolean);
+      }
+    }
+    config.runtime = runtimeCfg;
+  }
+
+  if (obj["alerts"] !== undefined) {
+    if (typeof obj["alerts"] !== "object" || obj["alerts"] === null || Array.isArray(obj["alerts"])) {
+      throw new Error(`invalid config ${absPath}: "alerts" must be an object`);
+    }
+    const al = obj["alerts"] as Record<string, unknown>;
+    const alertsCfg: AlertsPolicyConfig = {};
+    if (al["dedupeWindowMs"] !== undefined) {
+      if (typeof al["dedupeWindowMs"] !== "number" || al["dedupeWindowMs"] < 0) {
+        throw new Error(`invalid config ${absPath}: "alerts.dedupeWindowMs" must be a non-negative number`);
+      }
+      alertsCfg.dedupeWindowMs = al["dedupeWindowMs"];
+    }
+    if (al["maxPerMinute"] !== undefined) {
+      if (typeof al["maxPerMinute"] !== "number" || al["maxPerMinute"] <= 0) {
+        throw new Error(`invalid config ${absPath}: "alerts.maxPerMinute" must be a positive number`);
+      }
+      alertsCfg.maxPerMinute = al["maxPerMinute"];
+    }
+    if (al["webhooks"] !== undefined) {
+      if (!Array.isArray(al["webhooks"])) {
+        throw new Error(`invalid config ${absPath}: "alerts.webhooks" must be an array`);
+      }
+      const webhooks: PolicyWebhookConfig[] = [];
+      for (const item of al["webhooks"]) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          throw new Error(`invalid config ${absPath}: each alerts.webhooks entry must be an object`);
+        }
+        const w = item as Record<string, unknown>;
+        if (typeof w["url"] !== "string" || !w["url"].trim()) {
+          throw new Error(`invalid config ${absPath}: alerts.webhooks entry requires a non-empty "url"`);
+        }
+        const wh: PolicyWebhookConfig = { url: w["url"].trim() };
+        if (typeof w["format"] === "string") {
+          if (!["auto", "slack", "discord", "feishu", "generic"].includes(w["format"])) {
+            throw new Error(`invalid config ${absPath}: invalid webhook format "${w["format"]}"`);
+          }
+          wh.format = w["format"] as PolicyWebhookConfig["format"];
+        }
+        if (typeof w["minSeverity"] === "string") {
+          if (!VALID_SEVERITIES.has(w["minSeverity"])) {
+            throw new Error(`invalid config ${absPath}: invalid webhook minSeverity "${w["minSeverity"]}"`);
+          }
+          wh.minSeverity = w["minSeverity"] as Severity;
+        }
+        if (Array.isArray(w["actions"])) {
+          wh.actions = (w["actions"] as unknown[]).filter(
+            (a): a is "blocked" | "sanitized" | "audited" =>
+              a === "blocked" || a === "sanitized" || a === "audited",
+          );
+        }
+        if (typeof w["secretEnv"] === "string" && w["secretEnv"].trim()) {
+          wh.secretEnv = w["secretEnv"].trim();
+        }
+        if (typeof w["headers"] === "object" && w["headers"] !== null && !Array.isArray(w["headers"])) {
+          wh.headers = Object.fromEntries(
+            Object.entries(w["headers"] as Record<string, unknown>).filter(
+              (kv): kv is [string, string] => typeof kv[1] === "string",
+            ),
+          );
+        }
+        webhooks.push(wh);
+      }
+      alertsCfg.webhooks = webhooks;
+    }
+    config.alerts = alertsCfg;
+  }
+
   return { path: absPath, config };
 }
 
@@ -358,6 +481,54 @@ export function writeBaselineFile(baselinePath: string, baseline: CanaryWireBase
   mkdirSync(dirname(absPath), { recursive: true });
   writeFileSync(absPath, JSON.stringify(baseline, null, 2) + "\n", "utf8");
   return absPath;
+}
+
+/**
+ * Upsert a runtime capability rule (`fsAllowWrite`, `fsDenyWrite`, `fsDenyRead`,
+ * `allowedDomains`, `deniedDomains`, or `denyTools` suppression) into `.canarywirerc.json`,
+ * preserving all existing fields in the file.
+ */
+export function upsertRuntimePolicyRule(
+  configPath: string,
+  update: {
+    field: "fsAllowWrite" | "fsDenyWrite" | "fsDenyRead" | "allowedDomains" | "deniedDomains";
+    pattern: string;
+  },
+): { path: string; added: boolean; runtime: RuntimePolicyConfig } {
+  const absPath = resolve(configPath);
+  let root: Record<string, unknown> = {};
+  if (existsSync(absPath)) {
+    const parsed = parseJsonc(readFileSync(absPath, "utf8"));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      root = { ...(parsed as Record<string, unknown>) };
+    }
+  }
+  const cleanPattern = update.pattern.trim();
+  if (!cleanPattern) {
+    throw new Error("Policy rule pattern must not be empty");
+  }
+  const existingRuntime =
+    typeof root["runtime"] === "object" && root["runtime"] !== null && !Array.isArray(root["runtime"])
+      ? { ...(root["runtime"] as Record<string, unknown>) }
+      : {};
+  const list = Array.isArray(existingRuntime[update.field])
+    ? (existingRuntime[update.field] as unknown[]).filter((x): x is string => typeof x === "string")
+    : [];
+  const added = !list.includes(cleanPattern);
+  if (added) {
+    list.push(cleanPattern);
+  }
+  existingRuntime[update.field] = list;
+  root["runtime"] = existingRuntime;
+
+  mkdirSync(dirname(absPath), { recursive: true });
+  writeFileSync(absPath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  const loaded = loadConfigFile(absPath);
+  return {
+    path: absPath,
+    added,
+    runtime: loaded.config.runtime ?? {},
+  };
 }
 
 function isRuleExpired(expires: string | undefined, now: Date): boolean {

@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { discoverMachine, discoverTarget, readTextFile } from "../adapters/discover";
 import { parseJsonc } from "../adapters/parsers";
+import type { HookConcreteClient } from "../core/hook-adapter";
+import { HOOK_CONCRETE_CLIENTS } from "../core/hook-adapter";
 import {
   buildBaseline,
   DEFAULT_BASELINE_FILENAME,
@@ -25,6 +27,7 @@ import { readDaemonDescriptor } from "../sandbox/daemon-client";
 import { detectOsSandboxCapabilities } from "../sandbox/os-sandbox";
 import type { WrapMode } from "../sandbox/stdio-firewall";
 import { makeDisplay, packageVersion, runScan } from "./scan";
+import { inspectServiceStatus } from "./service";
 
 export type WrapLauncher = "canarywire" | "npx";
 
@@ -50,8 +53,10 @@ export interface InitOptions {
   launcher?: WrapLauncher;
   /** Severity threshold for pre-commit scan (default: "high"). */
   failOn?: Severity;
-  /** Install native AI agent hooks for Claude Code (.claude/settings.json) and Cursor (.cursor/hooks.json). */
+  /** Install native AI agent hooks for Claude Code, Cursor, Gemini CLI, Windsurf, and/or Antigravity. */
   hooks?: boolean;
+  /** Explicit subset of hook clients to install (or `"all"` for all 5 dialects). */
+  hookClients?: HookConcreteClient[] | "all";
   /** Register remote HTTP/SSE MCP servers in routes.json and rewrite their URLs to local daemon `/mcp/<slug>`. */
   proxyRemote?: boolean;
   /** Pass `--isolate` (OS-native sandbox) into wrapped stdio MCP entries. */
@@ -93,7 +98,7 @@ export interface DoctorOptions {
 }
 
 export interface AgentHookRecord {
-  client: "Claude Code" | "Cursor";
+  client: "Claude Code" | "Cursor" | "Gemini CLI" | "Windsurf" | "Antigravity";
   path: string;
   status: "installed" | "updated" | "removed" | "unchanged" | "not-installed";
   events: string[];
@@ -379,7 +384,7 @@ function isCanaryWireHookCommand(cmd: unknown): boolean {
   return /(?:^|\s|["'\\/])canarywire(?:\.exe)?(?:@[^\s"']+)?["']?\s+hook\b/i.test(cmd);
 }
 
-function buildAgentHookCommand(client: "claude" | "cursor", mode: WrapMode, launcher: WrapLauncher): string {
+function buildAgentHookCommand(client: HookConcreteClient, mode: WrapMode, launcher: WrapLauncher): string {
   const prefix = launcher === "npx" ? "npx -y canarywire" : "canarywire";
   return `${prefix} hook --client ${client} --mode ${mode}`;
 }
@@ -608,6 +613,413 @@ function removeCursorHooksFile(
     writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
   }
   return { client: "Cursor", path: shown, status: "removed", events: removedEvents };
+}
+
+function installGeminiHooksFile(
+  filePath: string,
+  opts: { mode: WrapMode; launcher: WrapLauncher; dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  const cmd = buildAgentHookCommand("gemini", opts.mode, opts.launcher);
+  let root: Record<string, unknown> = {};
+  const existed = existsSync(filePath);
+  if (existed) {
+    try {
+      const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+      if (isObject(parsed)) root = parsed;
+    } catch {
+      return { client: "Gemini CLI", path: shown, status: "unchanged", events: [] };
+    }
+  }
+
+  const hooksObj: Record<string, unknown> = isObject(root["hooks"]) ? { ...root["hooks"] } : {};
+  const targetEvents = ["BeforeTool", "AfterTool"];
+  let changed = false;
+
+  for (const evName of targetEvents) {
+    const existingList = Array.isArray(hooksObj[evName]) ? [...(hooksObj[evName] as unknown[])] : [];
+    const alreadyPresent = existingList.some((entry) => {
+      if (!isObject(entry)) return false;
+      if (isCanaryWireHookCommand(entry["command"])) return true;
+      const inner = Array.isArray(entry["hooks"]) ? entry["hooks"] : [];
+      return inner.some((h) => isObject(h) && isCanaryWireHookCommand(h["command"]));
+    });
+    if (!alreadyPresent) {
+      existingList.push({
+        matcher: "*",
+        hooks: [{ name: "canarywire-guard", type: "command", command: cmd }],
+      });
+      hooksObj[evName] = existingList;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { client: "Gemini CLI", path: shown, status: "unchanged", events: targetEvents };
+  }
+
+  root["hooks"] = hooksObj;
+  const backupFile = `${filePath}.canarywire.bak`;
+  let backupShown: string | undefined;
+  if (!opts.dryRun) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    if (existed && !existsSync(backupFile)) {
+      copyFileSync(filePath, backupFile);
+      backupShown = opts.display(backupFile);
+    }
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  } else if (existed && !existsSync(backupFile)) {
+    backupShown = opts.display(backupFile);
+  }
+
+  return {
+    client: "Gemini CLI",
+    path: shown,
+    status: existed ? "updated" : "installed",
+    events: targetEvents,
+    ...(backupShown ? { backupPath: backupShown } : {}),
+  };
+}
+
+function removeGeminiHooksFile(
+  filePath: string,
+  opts: { dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  if (!existsSync(filePath)) {
+    return { client: "Gemini CLI", path: shown, status: "not-installed", events: [] };
+  }
+  let root: Record<string, unknown>;
+  try {
+    const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+    if (!isObject(parsed) || !isObject(parsed["hooks"])) {
+      return { client: "Gemini CLI", path: shown, status: "not-installed", events: [] };
+    }
+    root = parsed;
+  } catch {
+    return { client: "Gemini CLI", path: shown, status: "not-installed", events: [] };
+  }
+
+  const hooksObj = { ...(root["hooks"] as Record<string, unknown>) };
+  const removedEvents: string[] = [];
+
+  for (const evName of ["BeforeTool", "AfterTool"]) {
+    const list = hooksObj[evName];
+    if (!Array.isArray(list)) continue;
+    const filtered = list.filter((entry) => {
+      if (!isObject(entry)) return true;
+      if (isCanaryWireHookCommand(entry["command"])) return false;
+      if (Array.isArray(entry["hooks"])) {
+        const inner = entry["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
+        if (inner.length !== entry["hooks"].length) {
+          if (inner.length === 0) return false;
+          entry["hooks"] = inner;
+        }
+      }
+      return true;
+    });
+    if (filtered.length !== list.length) {
+      removedEvents.push(evName);
+      if (filtered.length === 0) delete hooksObj[evName];
+      else hooksObj[evName] = filtered;
+    }
+  }
+
+  if (removedEvents.length === 0) {
+    return { client: "Gemini CLI", path: shown, status: "not-installed", events: [] };
+  }
+
+  if (Object.keys(hooksObj).length === 0) delete root["hooks"];
+  else root["hooks"] = hooksObj;
+
+  if (!opts.dryRun) {
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  }
+  return { client: "Gemini CLI", path: shown, status: "removed", events: removedEvents };
+}
+
+function installWindsurfHooksFile(
+  filePath: string,
+  opts: { mode: WrapMode; launcher: WrapLauncher; dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  const cmd = buildAgentHookCommand("windsurf", opts.mode, opts.launcher);
+  let root: Record<string, unknown> = {};
+  const existed = existsSync(filePath);
+  if (existed) {
+    try {
+      const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+      if (isObject(parsed)) root = parsed;
+    } catch {
+      return { client: "Windsurf", path: shown, status: "unchanged", events: [] };
+    }
+  }
+
+  const hooksObj: Record<string, unknown> = isObject(root["hooks"]) ? { ...root["hooks"] } : {};
+  const targetEvents = [
+    "pre_run_command",
+    "pre_write_code",
+    "pre_read_code",
+    "pre_mcp_tool_use",
+    "post_read_code",
+  ];
+  let changed = false;
+
+  for (const evName of targetEvents) {
+    const list = Array.isArray(hooksObj[evName]) ? [...(hooksObj[evName] as unknown[])] : [];
+    const alreadyPresent = list.some((entry) => isObject(entry) && isCanaryWireHookCommand(entry["command"]));
+    if (!alreadyPresent) {
+      list.push({ command: cmd, show_output: evName.startsWith("pre_") });
+      hooksObj[evName] = list;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { client: "Windsurf", path: shown, status: "unchanged", events: targetEvents };
+  }
+
+  root["hooks"] = hooksObj;
+  const backupFile = `${filePath}.canarywire.bak`;
+  let backupShown: string | undefined;
+  if (!opts.dryRun) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    if (existed && !existsSync(backupFile)) {
+      copyFileSync(filePath, backupFile);
+      backupShown = opts.display(backupFile);
+    }
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  } else if (existed && !existsSync(backupFile)) {
+    backupShown = opts.display(backupFile);
+  }
+
+  return {
+    client: "Windsurf",
+    path: shown,
+    status: existed ? "updated" : "installed",
+    events: targetEvents,
+    ...(backupShown ? { backupPath: backupShown } : {}),
+  };
+}
+
+function removeWindsurfHooksFile(
+  filePath: string,
+  opts: { dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  if (!existsSync(filePath)) {
+    return { client: "Windsurf", path: shown, status: "not-installed", events: [] };
+  }
+  let root: Record<string, unknown>;
+  try {
+    const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+    if (!isObject(parsed) || !isObject(parsed["hooks"])) {
+      return { client: "Windsurf", path: shown, status: "not-installed", events: [] };
+    }
+    root = parsed;
+  } catch {
+    return { client: "Windsurf", path: shown, status: "not-installed", events: [] };
+  }
+
+  const hooksObj = { ...(root["hooks"] as Record<string, unknown>) };
+  const removedEvents: string[] = [];
+
+  for (const evName of [
+    "pre_run_command",
+    "pre_write_code",
+    "pre_read_code",
+    "pre_mcp_tool_use",
+    "post_run_command",
+    "post_write_code",
+    "post_read_code",
+    "post_mcp_tool_use",
+  ]) {
+    const list = hooksObj[evName];
+    if (!Array.isArray(list)) continue;
+    const filtered = list.filter((entry) => !(isObject(entry) && isCanaryWireHookCommand(entry["command"])));
+    if (filtered.length !== list.length) {
+      removedEvents.push(evName);
+      if (filtered.length === 0) delete hooksObj[evName];
+      else hooksObj[evName] = filtered;
+    }
+  }
+
+  if (removedEvents.length === 0) {
+    return { client: "Windsurf", path: shown, status: "not-installed", events: [] };
+  }
+
+  if (Object.keys(hooksObj).length === 0) delete root["hooks"];
+  else root["hooks"] = hooksObj;
+
+  if (!opts.dryRun) {
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  }
+  return { client: "Windsurf", path: shown, status: "removed", events: removedEvents };
+}
+
+function installAntigravityHooksFile(
+  filePath: string,
+  opts: { mode: WrapMode; launcher: WrapLauncher; dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  const cmd = buildAgentHookCommand("antigravity", opts.mode, opts.launcher);
+  let root: Record<string, unknown> = {};
+  const existed = existsSync(filePath);
+  if (existed) {
+    try {
+      const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+      if (isObject(parsed)) root = parsed;
+    } catch {
+      return { client: "Antigravity", path: shown, status: "unchanged", events: [] };
+    }
+  }
+
+  const targetEvents = ["PreToolUse", "PostToolUse"];
+  const namedKey = "canarywire-guard";
+  const existingEntry = isObject(root[namedKey]) ? { ...(root[namedKey] as Record<string, unknown>) } : {};
+  let changed = false;
+
+  for (const evName of targetEvents) {
+    const existingList = Array.isArray(existingEntry[evName]) ? [...(existingEntry[evName] as unknown[])] : [];
+    const alreadyPresent = existingList.some((group) => {
+      if (!isObject(group)) return false;
+      const inner = Array.isArray(group["hooks"]) ? group["hooks"] : [];
+      return inner.some((h) => isObject(h) && isCanaryWireHookCommand(h["command"]));
+    });
+    if (!alreadyPresent) {
+      existingList.push({
+        matcher: "*",
+        hooks: [{ type: "command", command: cmd }],
+      });
+      existingEntry[evName] = existingList;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { client: "Antigravity", path: shown, status: "unchanged", events: targetEvents };
+  }
+
+  root[namedKey] = existingEntry;
+  const backupFile = `${filePath}.canarywire.bak`;
+  let backupShown: string | undefined;
+  if (!opts.dryRun) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    if (existed && !existsSync(backupFile)) {
+      copyFileSync(filePath, backupFile);
+      backupShown = opts.display(backupFile);
+    }
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  } else if (existed && !existsSync(backupFile)) {
+    backupShown = opts.display(backupFile);
+  }
+
+  return {
+    client: "Antigravity",
+    path: shown,
+    status: existed ? "updated" : "installed",
+    events: targetEvents,
+    ...(backupShown ? { backupPath: backupShown } : {}),
+  };
+}
+
+function removeAntigravityHooksFile(
+  filePath: string,
+  opts: { dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  if (!existsSync(filePath)) {
+    return { client: "Antigravity", path: shown, status: "not-installed", events: [] };
+  }
+  let root: Record<string, unknown>;
+  try {
+    const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+    if (!isObject(parsed)) {
+      return { client: "Antigravity", path: shown, status: "not-installed", events: [] };
+    }
+    root = { ...parsed };
+  } catch {
+    return { client: "Antigravity", path: shown, status: "not-installed", events: [] };
+  }
+
+  const removedEvents = new Set<string>();
+  let changed = false;
+
+  for (const [hookKey, spec] of Object.entries(root)) {
+    if (!isObject(spec)) continue;
+    const nextSpec = { ...spec };
+    let specChanged = false;
+    for (const evName of ["PreToolUse", "PostToolUse"]) {
+      const list = nextSpec[evName];
+      if (!Array.isArray(list)) continue;
+      const filtered = list.filter((group) => {
+        if (!isObject(group) || !Array.isArray(group["hooks"])) return true;
+        const inner = group["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
+        if (inner.length !== group["hooks"].length) {
+          if (inner.length === 0) return false;
+          group["hooks"] = inner;
+        }
+        return true;
+      });
+      if (filtered.length !== list.length) {
+        removedEvents.add(evName);
+        specChanged = true;
+        if (filtered.length === 0) delete nextSpec[evName];
+        else nextSpec[evName] = filtered;
+      }
+    }
+    if (specChanged) {
+      changed = true;
+      const remainingKeys = Object.keys(nextSpec).filter((k) => k !== "enabled");
+      if (hookKey === "canarywire-guard" && remainingKeys.length === 0) {
+        delete root[hookKey];
+      } else {
+        root[hookKey] = nextSpec;
+      }
+    }
+  }
+
+  if (!changed) {
+    return { client: "Antigravity", path: shown, status: "not-installed", events: [] };
+  }
+
+  if (!opts.dryRun) {
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  }
+  return { client: "Antigravity", path: shown, status: "removed", events: [...removedEvents] };
+}
+
+function resolveTargetHookClients(opts: {
+  targetDir: string;
+  home: string;
+  global: boolean;
+  hookClients?: HookConcreteClient[] | "all";
+}): HookConcreteClient[] {
+  if (opts.hookClients === "all") {
+    return [...HOOK_CONCRETE_CLIENTS];
+  }
+  if (Array.isArray(opts.hookClients) && opts.hookClients.length > 0) {
+    return [...new Set(opts.hookClients)];
+  }
+  // Default smart detection: always include Claude Code & Cursor, plus any detected Gemini CLI / Windsurf / Antigravity workspace or global folder
+  const selected = new Set<HookConcreteClient>(["claude", "cursor"]);
+  if (existsSync(join(opts.targetDir, ".gemini")) || (opts.global && existsSync(join(opts.home, ".gemini")))) {
+    selected.add("gemini");
+  }
+  if (
+    existsSync(join(opts.targetDir, ".windsurf")) ||
+    (opts.global && existsSync(join(opts.home, ".codeium", "windsurf")))
+  ) {
+    selected.add("windsurf");
+  }
+  if (
+    existsSync(join(opts.targetDir, ".agents")) ||
+    existsSync(join(opts.targetDir, ".agent")) ||
+    (opts.global && existsSync(join(opts.home, ".gemini", "config")))
+  ) {
+    selected.add("antigravity");
+  }
+  return [...selected];
 }
 
 function hasInstalledAgentHooks(filePath: string): boolean {
@@ -922,39 +1334,47 @@ export function runInit(options: InitOptions = {}): InitReport {
   }
 
   if (options.hooks) {
-    agentHooks.push(
-      installClaudeHooksFile(join(targetDir, ".claude", "settings.json"), {
-        mode: wrapMode,
-        launcher,
-        dryRun,
-        display,
-      }),
-    );
-    agentHooks.push(
-      installCursorHooksFile(join(targetDir, ".cursor", "hooks.json"), {
-        mode: wrapMode,
-        launcher,
-        dryRun,
-        display,
-      }),
-    );
-    if (options.global) {
-      agentHooks.push(
-        installClaudeHooksFile(join(home, ".claude", "settings.json"), {
-          mode: wrapMode,
-          launcher,
-          dryRun,
-          display,
-        }),
-      );
-      agentHooks.push(
-        installCursorHooksFile(join(home, ".cursor", "hooks.json"), {
-          mode: wrapMode,
-          launcher,
-          dryRun,
-          display,
-        }),
-      );
+    const selectedClients = resolveTargetHookClients({
+      targetDir,
+      home,
+      global: Boolean(options.global),
+      hookClients: options.hookClients,
+    });
+    const hookOpts = { mode: wrapMode, launcher, dryRun, display };
+    for (const cl of selectedClients) {
+      if (cl === "claude") {
+        agentHooks.push(installClaudeHooksFile(join(targetDir, ".claude", "settings.json"), hookOpts));
+        if (options.global) {
+          agentHooks.push(installClaudeHooksFile(join(home, ".claude", "settings.json"), hookOpts));
+        }
+      } else if (cl === "cursor") {
+        agentHooks.push(installCursorHooksFile(join(targetDir, ".cursor", "hooks.json"), hookOpts));
+        if (options.global) {
+          agentHooks.push(installCursorHooksFile(join(home, ".cursor", "hooks.json"), hookOpts));
+        }
+      } else if (cl === "gemini") {
+        agentHooks.push(installGeminiHooksFile(join(targetDir, ".gemini", "settings.json"), hookOpts));
+        if (options.global) {
+          agentHooks.push(installGeminiHooksFile(join(home, ".gemini", "settings.json"), hookOpts));
+        }
+      } else if (cl === "windsurf") {
+        agentHooks.push(installWindsurfHooksFile(join(targetDir, ".windsurf", "hooks.json"), hookOpts));
+        if (options.global) {
+          agentHooks.push(
+            installWindsurfHooksFile(join(home, ".codeium", "windsurf", "hooks.json"), hookOpts),
+          );
+        }
+      } else if (cl === "antigravity") {
+        const agyDir = existsSync(join(targetDir, ".agent")) && !existsSync(join(targetDir, ".agents"))
+          ? ".agent"
+          : ".agents";
+        agentHooks.push(installAntigravityHooksFile(join(targetDir, agyDir, "hooks.json"), hookOpts));
+        if (options.global) {
+          agentHooks.push(
+            installAntigravityHooksFile(join(home, ".gemini", "config", "hooks.json"), hookOpts),
+          );
+        }
+      }
     }
   }
 
@@ -1066,21 +1486,35 @@ export function runUnwrap(options: UnwrapOptions = {}): UnwrapReport {
 
   const agentHooks: AgentHookRecord[] = [];
   if (!options.keepAgentHooks) {
-    const hookCandidates: Array<{ kind: "claude" | "cursor"; path: string }> = [
+    const hookCandidates: Array<{ kind: HookConcreteClient; path: string }> = [
       { kind: "claude", path: join(targetDir, ".claude", "settings.json") },
       { kind: "cursor", path: join(targetDir, ".cursor", "hooks.json") },
+      { kind: "gemini", path: join(targetDir, ".gemini", "settings.json") },
+      { kind: "windsurf", path: join(targetDir, ".windsurf", "hooks.json") },
+      { kind: "antigravity", path: join(targetDir, ".agents", "hooks.json") },
+      { kind: "antigravity", path: join(targetDir, ".agent", "hooks.json") },
     ];
     if (options.global) {
       hookCandidates.push(
         { kind: "claude", path: join(home, ".claude", "settings.json") },
         { kind: "cursor", path: join(home, ".cursor", "hooks.json") },
+        { kind: "gemini", path: join(home, ".gemini", "settings.json") },
+        { kind: "windsurf", path: join(home, ".codeium", "windsurf", "hooks.json") },
+        { kind: "antigravity", path: join(home, ".gemini", "config", "hooks.json") },
       );
     }
+    const rmOpts = { dryRun, display };
     for (const c of hookCandidates) {
       const rec =
         c.kind === "claude"
-          ? removeClaudeHooksFile(c.path, { dryRun, display })
-          : removeCursorHooksFile(c.path, { dryRun, display });
+          ? removeClaudeHooksFile(c.path, rmOpts)
+          : c.kind === "cursor"
+            ? removeCursorHooksFile(c.path, rmOpts)
+            : c.kind === "gemini"
+              ? removeGeminiHooksFile(c.path, rmOpts)
+              : c.kind === "windsurf"
+                ? removeWindsurfHooksFile(c.path, rmOpts)
+                : removeAntigravityHooksFile(c.path, rmOpts);
       if (rec.status === "removed") agentHooks.push(rec);
     }
   }
@@ -1296,16 +1730,29 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
       : "Not running (start with `canarywire daemon` for live dashboard & `--mode prompt`)",
   });
 
-  // 9. Native AI Agent Hooks (Claude Code / Cursor)
+  // 9. Native AI Agent Hooks (Claude Code / Cursor / Gemini CLI / Windsurf / Antigravity)
   const claudeHookInstalled =
     hasInstalledAgentHooks(join(cwd, ".claude", "settings.json")) ||
     hasInstalledAgentHooks(join(home, ".claude", "settings.json"));
   const cursorHookInstalled =
     hasInstalledAgentHooks(join(cwd, ".cursor", "hooks.json")) ||
     hasInstalledAgentHooks(join(home, ".cursor", "hooks.json"));
+  const geminiHookInstalled =
+    hasInstalledAgentHooks(join(cwd, ".gemini", "settings.json")) ||
+    hasInstalledAgentHooks(join(home, ".gemini", "settings.json"));
+  const windsurfHookInstalled =
+    hasInstalledAgentHooks(join(cwd, ".windsurf", "hooks.json")) ||
+    hasInstalledAgentHooks(join(home, ".codeium", "windsurf", "hooks.json"));
+  const agyHookInstalled =
+    hasInstalledAgentHooks(join(cwd, ".agents", "hooks.json")) ||
+    hasInstalledAgentHooks(join(cwd, ".agent", "hooks.json")) ||
+    hasInstalledAgentHooks(join(home, ".gemini", "config", "hooks.json"));
   const hookParts: string[] = [];
   if (claudeHookInstalled) hookParts.push("Claude Code: INSTALLED");
   if (cursorHookInstalled) hookParts.push("Cursor: INSTALLED");
+  if (geminiHookInstalled) hookParts.push("Gemini CLI: INSTALLED");
+  if (windsurfHookInstalled) hookParts.push("Windsurf: INSTALLED");
+  if (agyHookInstalled) hookParts.push("Antigravity: INSTALLED");
   checks.push({
     id: "agent-hooks",
     label: "Agent Native Hooks",
@@ -1313,7 +1760,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     summary:
       hookParts.length > 0
         ? hookParts.join(" · ")
-        : "Not configured (Claude Code / Cursor built-in tool hooks)",
+        : "Not configured (Claude / Cursor / Gemini / Windsurf / Antigravity hooks)",
     ...(hookParts.length === 0
       ? { detail: "Run `canarywire init --hooks` to guard built-in Bash / Read / Write tools via `canarywire hook`." }
       : {}),
@@ -1331,7 +1778,21 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
         ? "0 remote MCP route(s) registered"
         : `${routes.length} remote MCP route(s) registered (${routes.map((r) => `/mcp/${r.slug}`).join(", ")})`,
     ...(routes.length > 0 && !daemonDesc
-      ? { detail: "Start `canarywire daemon` so rewritten `/mcp/<slug>` remote MCP URLs can forward traffic." }
+      ? { detail: "Start `canarywire daemon` (or `canarywire service install`) so rewritten `/mcp/<slug>` URLs forward traffic." }
+      : {}),
+  });
+
+  // 11. User-Space Daemon Autostart Service
+  const svcStatus = inspectServiceStatus({ home, platform });
+  checks.push({
+    id: "service",
+    label: "Daemon Autostart",
+    status: svcStatus.installed ? "ok" : "info",
+    summary: svcStatus.installed
+      ? `Installed (${svcStatus.backend}${svcStatus.running ? ", daemon RUNNING" : ""})`
+      : `Not installed (${svcStatus.backend})`,
+    ...(!svcStatus.installed && routes.length > 0
+      ? { detail: "Run `canarywire service install` to autostart the Live Shield daemon on login (zero sudo)." }
       : {}),
   });
 

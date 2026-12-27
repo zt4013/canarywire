@@ -1,5 +1,6 @@
 import type { DoctorReport, InitReport, UnwrapReport } from "../commands/init";
 import type { LockResult } from "../commands/lock";
+import type { ServiceReport } from "../commands/service";
 import type { TrapReport } from "../commands/trap";
 import type { VerifyReport } from "../commands/verify";
 import type { WallOfShameReport } from "../commands/wall-of-shame";
@@ -169,7 +170,16 @@ function renderFinding(f: Finding, paint: (s: string, style: string) => string, 
 }
 
 export function renderJson(
-  report: ScanReport | TrapReport | LockResult | VerifyReport | WallOfShameReport | InitReport | UnwrapReport | DoctorReport,
+  report:
+    | ScanReport
+    | TrapReport
+    | LockResult
+    | VerifyReport
+    | WallOfShameReport
+    | InitReport
+    | UnwrapReport
+    | DoctorReport
+    | ServiceReport,
 ): string {
   return JSON.stringify(report, null, 2);
 }
@@ -538,22 +548,6 @@ export function renderInitReport(report: InitReport, opts: Pick<RenderOptions, "
     }
   }
 
-  if (report.agentHooks && report.agentHooks.length > 0) {
-    lines.push("");
-    lines.push(paint(`${g.dot} Native AI agent hooks removed:`, ANSI.bold));
-    for (const h of report.agentHooks) {
-      lines.push(`  [REMOVED] ${paint(sanitizeForTerminal(h.path), ANSI.cyan)} ${paint(`(${h.client})`, ANSI.dim)}`);
-    }
-  }
-
-  if (report.remoteRoutes && report.remoteRoutes.length > 0) {
-    lines.push("");
-    lines.push(paint(`${g.dot} Remote MCP URLs restored:`, ANSI.bold));
-    for (const r of report.remoteRoutes) {
-      lines.push(`  [RESTORED] ${paint(r.serverName, ANSI.cyan)} ${paint(`-> ${r.upstreamUrl}`, ANSI.dim)}`);
-    }
-  }
-
   lines.push("");
   if (report.hook.path) {
     const label = report.dryRun ? `Would ${report.hook.status === "updated" ? "update" : "install"}` : report.hook.status;
@@ -712,6 +706,54 @@ export function renderDoctorReport(report: DoctorReport, opts: Pick<RenderOption
     if (check.detail) {
       lines.push(`         ${paint(g.arrow, ANSI.dim)} ${paint(sanitizeForTerminal(check.detail), ANSI.dim)}`);
     }
+  }
+  return lines.join("\n");
+}
+
+export function renderServiceReport(report: ServiceReport, opts: Pick<RenderOptions, "color" | "ascii">): string {
+  const paint = (s: string, style: string): string => (opts.color ? style + s + ANSI.reset : s);
+  const g = opts.ascii
+    ? { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", ml: "+", mr: "+", arrow: ">" }
+    : { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", ml: "├", mr: "┤", arrow: "›" };
+
+  const width = 70;
+  const inner = width - 2;
+  const line = (content = ""): string => {
+    const pad = Math.max(0, inner - 2 - visibleLength(content));
+    return `${g.v} ${content}${" ".repeat(pad)} ${g.v}`;
+  };
+  const rule = (l: string, r: string): string => l + g.h.repeat(inner) + r;
+
+  const statusBadge = report.installed
+    ? paint(" [INSTALLED] ", ANSI.green + ANSI.bold)
+    : paint(" [NOT INSTALLED] ", ANSI.yellow + ANSI.bold);
+  const runLabel = report.running
+    ? paint(`RUNNING${report.pid ? ` (PID ${report.pid})` : ""}`, ANSI.green + ANSI.bold)
+    : paint("STOPPED", ANSI.dim);
+
+  const lines: string[] = [];
+  lines.push(rule(g.tl, g.tr));
+  lines.push(
+    line(
+      paint("CANARYWIRE SERVICE", ANSI.bold) +
+        paint(
+          report.dryRun
+            ? `  Dry-Run (${report.action})`
+            : `  User-Space Daemon Autostart (${report.action})`,
+          ANSI.dim,
+        ),
+    ),
+  );
+  lines.push(rule(g.ml, g.mr));
+  lines.push(line(`Autostart ${statusBadge}  Backend: ${paint(report.backend, ANSI.cyan)}`));
+  lines.push(line(`Daemon    ${runLabel}${report.daemonUrl ? ` · ${report.daemonUrl}` : ""}`));
+  lines.push(rule(g.bl, g.br));
+  lines.push("");
+  lines.push(`  Definition : ${paint(sanitizeForTerminal(report.definitionPath), ANSI.cyan)}`);
+  lines.push(`  Log File   : ${paint(sanitizeForTerminal(report.logPath), ANSI.dim)}`);
+  lines.push(`  Command    : ${paint(sanitizeForTerminal(report.commandLine), ANSI.dim)}`);
+  if (report.detail) {
+    lines.push(`  ${paint(g.arrow, ANSI.yellow)} ${sanitizeForTerminal(report.detail)}`);
   }
   return lines.join("\n");
 }

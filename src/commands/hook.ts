@@ -5,6 +5,9 @@ import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import { formatHookOutput, normalizeHookInput } from "../core/hook-adapter";
 import type { HookClientKind, NormalizedHookEvent } from "../core/hook-adapter";
 import { scanInjection } from "../core/injection";
+import { inspectToolPathAccess } from "../core/path-guard";
+import { discoverConfigPath, loadConfigFile } from "../core/policy";
+import type { RuntimePolicyConfig } from "../core/policy";
 import { inspectShellCommand } from "../core/shell-guard";
 import { findSensitivePathInValue } from "../core/taint";
 import { BlindTaintSessionStore } from "../core/taint-store";
@@ -12,6 +15,8 @@ import { SEVERITY_ORDER } from "../core/types";
 import { scanUnicode } from "../core/unicode";
 import { DaemonClient } from "../sandbox/daemon-client";
 import type { WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
+import { createAlertWebhookDispatcher } from "../sandbox/webhook";
+import type { AlertWebhookDispatcher, WebhookEndpointSpec } from "../sandbox/webhook";
 
 /**
  * Native AI Agent Hook Guard (`canarywire hook`).
@@ -33,6 +38,12 @@ export interface HookOptions {
   dlpPatterns?: DlpCustomPattern[];
   taint?: boolean;
   shellGuard?: boolean;
+  pathGuard?: boolean;
+  runtimePolicy?: RuntimePolicyConfig;
+  configPath?: string;
+  noConfig?: boolean;
+  webhooks?: WebhookEndpointSpec[];
+  webhookDispatcher?: AlertWebhookDispatcher;
   strictExit?: boolean;
   daemonUrl?: string;
   daemonToken?: string;
@@ -42,6 +53,8 @@ export interface HookOptions {
   taintKeyPath?: string;
   auditLogPath?: string;
   quiet?: boolean;
+  cwd?: string;
+  home?: string;
   stderr?: NodeJS.WritableStream;
   onAudit?: (event: WrapAuditEvent) => void;
 }
@@ -86,11 +99,44 @@ export async function evaluateHookEvent(
     opts.dlp ?? (mode === "block" || mode === "prompt" ? "block" : mode === "audit" ? "audit" : "block");
   const taintEnabled = opts.taint !== false;
   const shellGuardEnabled = opts.shellGuard !== false;
+  const pathGuardEnabled = opts.pathGuard !== false;
   const promptTimeoutMs = opts.promptTimeoutMs ?? 30_000;
   const stderr = opts.stderr ?? process.stderr;
 
   const event = normalizeHookInput(rawPayload, opts.client ?? "auto");
+  const effectiveCwd = opts.cwd ?? event.cwd ?? process.cwd();
   const sessionName = `hook:${event.client}:${event.sessionId.slice(0, 12)}`;
+
+  // Load optional .canarywirerc.json runtime & alert webhook policies (unless --no-config)
+  let loadedConfig = undefined as ReturnType<typeof loadConfigFile> | undefined;
+  if (!opts.noConfig) {
+    const discovered = opts.configPath ?? discoverConfigPath({ cwd: effectiveCwd });
+    if (discovered) {
+      try {
+        loadedConfig = loadConfigFile(discovered);
+      } catch {
+        /* never break live agent hook execution on malformed optional .canarywirerc.json */
+      }
+    }
+  }
+  const effectiveRuntimePolicy: RuntimePolicyConfig | undefined =
+    opts.runtimePolicy ?? loadedConfig?.config.runtime;
+
+  const combinedWebhooks: WebhookEndpointSpec[] = [
+    ...(loadedConfig?.config.alerts?.webhooks ?? []),
+    ...(opts.webhooks ?? []),
+  ];
+  const webhookDispatcher =
+    opts.webhookDispatcher ??
+    (combinedWebhooks.length > 0
+      ? createAlertWebhookDispatcher({
+          endpoints: combinedWebhooks,
+          home: opts.home,
+          dedupeWindowMs: loadedConfig?.config.alerts?.dedupeWindowMs,
+          maxPerMinute: loadedConfig?.config.alerts?.maxPerMinute,
+        })
+      : undefined);
+  const pendingWebhooks: Promise<unknown>[] = [];
 
   const daemonClient = new DaemonClient({
     url: opts.daemonUrl,
@@ -123,6 +169,18 @@ export async function evaluateHookEvent(
       event: full,
       taint: latestTaintSummary,
     });
+    if (webhookDispatcher?.enabled) {
+      pendingWebhooks.push(
+        webhookDispatcher
+          .dispatch({
+            sessionId: event.sessionId,
+            sessionName,
+            transport: "hook",
+            event: full,
+          })
+          .catch(() => []),
+      );
+    }
     if (auditLogPath) {
       try {
         appendFileSync(auditLogPath, JSON.stringify(full) + "\n", "utf8");
@@ -235,6 +293,7 @@ export async function evaluateHookEvent(
         : undefined;
 
     const formatted = formatHookOutput(event, { allow: true, warningContext }, { strictExit: opts.strictExit });
+    if (pendingWebhooks.length > 0) await Promise.allSettled(pendingWebhooks);
     return {
       event,
       allowed: true,
@@ -244,13 +303,31 @@ export async function evaluateHookEvent(
     };
   }
 
-  // --- PRE PHASE: evaluate Shell Guard, Outbound DLP, and Cross-Tool Taint ---
+  // --- PRE PHASE: evaluate Self-Tamper / Path Guard, Shell Guard, Outbound DLP, and Cross-Tool Taint ---
   const violations: Array<{
     kind: WrapAuditEvent["kind"];
     severity: WrapAuditEvent["severity"];
     summary: string;
     detail: string;
   }> = [];
+
+  // 0) Self-Tamper & Runtime Path Capability Guard (runs on both Read & Write structured tools)
+  if (pathGuardEnabled || effectiveRuntimePolicy) {
+    const pathHits = inspectToolPathAccess(event.toolName, event.toolInput, {
+      cwd: effectiveCwd,
+      home: opts.home,
+      selfTamperGuard: pathGuardEnabled,
+      runtimePolicy: effectiveRuntimePolicy,
+    });
+    for (const hit of pathHits) {
+      violations.push({
+        kind: "path-guard",
+        severity: hit.severity,
+        summary: hit.summary,
+        detail: hit.detail,
+      });
+    }
+  }
 
   // 1) Shell Guard on Bash / beforeShellExecution
   if (shellGuardEnabled && event.shellCommand) {
@@ -332,6 +409,7 @@ export async function evaluateHookEvent(
       emitAudit({ ...v, action: "audited", toolName: event.toolName });
     }
     const formatted = formatHookOutput(event, { allow: true }, { strictExit: opts.strictExit });
+    if (pendingWebhooks.length > 0) await Promise.allSettled(pendingWebhooks);
     return {
       event,
       allowed: true,
@@ -361,6 +439,7 @@ export async function evaluateHookEvent(
         detail: `${primary.detail} (approved via Live Shield: ${decision})`,
       });
       const formatted = formatHookOutput(event, { allow: true }, { strictExit: opts.strictExit });
+      if (pendingWebhooks.length > 0) await Promise.allSettled(pendingWebhooks);
       return {
         event,
         allowed: true,
@@ -376,6 +455,7 @@ export async function evaluateHookEvent(
   }
   const reason = `CanaryWire blocked ${event.toolName}: ${primary.summary} (${primary.detail})`;
   const formatted = formatHookOutput(event, { allow: false, reason }, { strictExit: opts.strictExit });
+  if (pendingWebhooks.length > 0) await Promise.allSettled(pendingWebhooks);
 
   return {
     event,

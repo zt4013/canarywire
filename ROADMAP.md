@@ -1,5 +1,20 @@
 # CanaryWire Roadmap
 
+## Milestone: `v2.2.0` (Universal Native Hooks, Self-Tamper Guard, Autostart Service & Opt-In HMAC Webhooks) — ✅ Implemented
+
+### Phase 2.2A — 5-Client Native Hook Matrix & Zero-Sudo Background Service (`canarywire service`) — ✅ Implemented
+- **5-Client Hook Protocol Normalization (`src/core/hook-adapter.ts`, `src/commands/init.ts`)**: expands `canarywire hook` and `init --hooks` (`--hook-clients claude,cursor,gemini,windsurf,antigravity|all`) across **Claude Code**, **Cursor**, **Gemini CLI** (`BeforeTool`/`AfterTool`), **Windsurf Cascade** (enforcing mandatory Exit Code `2` + `stderr` on block), and **Antigravity** (enforcing strict camelCase protojson without unknown keys).
+- **Zero-Sudo User-Space Autostart (`src/commands/service.ts`)**: `canarywire service install | uninstall | status` manages macOS `LaunchAgents` plist, Linux `systemd --user` unit, and Windows `HKCU\...\Run` via `reg.exe` (zero inline PowerShell/C# AMSI triggers), surfaced in `canarywire doctor`.
+
+### Phase 2.2B — Self-Tamper Guard & Runtime Path Capability Rules — ✅ Implemented
+- **Anti-Self-Tamper & Critical Path Guard (`src/core/path-guard.ts`, `src/core/shell-guard.ts`)**: blocks prompt-injected agents from modifying `.canarywirerc.json`, `canarywire.lock.json`, 5-client hook/MCP configs, `.git/hooks/**`, `.github/workflows/**`, `~/.ssh/**`, and shell startup profiles via structured file tools (`-32005`) or shell redirection / `rm` / `sed -i` (`shell-control-file-tamper`), closing `..` traversal and mixed-case bypasses.
+- **Granular Capability Policy & Live Shield Persistence (`src/core/policy.ts`, `src/commands/daemon.ts`)**: supports `runtime.fsAllowWrite`, `fsDenyWrite`, `fsDenyRead`, `allowedDomains`, `deniedDomains` in `.canarywirerc.json`, plus authenticated `POST /api/policy/rules` persistence.
+
+### Phase 2.2C — 100% Opt-In Redacted HMAC-Signed Alert Webhooks — ✅ Implemented
+- **Zero-Telemetry-by-Default Alert Dispatcher (`src/sandbox/webhook.ts`)**: strictly disabled unless `--webhook <https-url>` or `alerts.webhooks` is explicitly configured; enforces HTTPS on remote endpoints, applies secondary secret & `$HOME` scrubbing, auto-formats Slack Block Kit / Discord Embeds / Feishu Cards / Generic SIEM JSON, signs payloads with `X-CanaryWire-Signature` (`HMAC-SHA256`), and enforces 60s deduplication + rate limiting.
+
+---
+
 ## Milestone: `v2.1.0` (Full-Stack AI Agent Runtime Firewall) — ✅ Implemented
 
 ### Phase 2.1A — Split-Exfil & Transformed Taint Engine + Zero-Plaintext HMAC Store — ✅ Implemented

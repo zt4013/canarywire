@@ -1,16 +1,31 @@
 /**
  * Multi-client AI Agent Hook Protocol Adapter (`src/core/hook-adapter.ts`).
  *
- * Normalizes stdin JSON hook payloads from Claude Code (`PreToolUse` / `PostToolUse`)
- * and Cursor (`beforeShellExecution` / `beforeMCPExecution` / `beforeReadFile` /
- * `afterFileEdit`) into a unified internal event structure, and formats allow / deny
- * / warning responses back into each client's exact expected JSON contract.
+ * Normalizes stdin JSON hook payloads across 5 native hook protocols:
+ * - Claude Code (`PreToolUse` / `PostToolUse`)
+ * - Cursor (`beforeShellExecution` / `beforeMCPExecution` / `beforeReadFile` / `afterFileEdit`)
+ * - Gemini CLI (`BeforeTool` / `AfterTool` in `.gemini/settings.json`)
+ * - Windsurf Cascade (`pre_run_command` / `pre_write_code` / `pre_read_code` / `pre_mcp_tool_use` / `post_*`)
+ * - Antigravity (`PreToolUse` / `PostToolUse` camelCase protojson in `.agents/hooks.json`)
+ *
+ * Formats allow / deny / warning responses back into each client's exact expected
+ * JSON or exit-code contract (including Windsurf's mandatory Exit Code 2 block
+ * and Antigravity's strict protojson key validation).
  */
 
-export type HookClientKind = "auto" | "claude" | "cursor";
+export type HookConcreteClient = "claude" | "cursor" | "gemini" | "windsurf" | "antigravity";
+export type HookClientKind = "auto" | HookConcreteClient;
+
+export const HOOK_CONCRETE_CLIENTS: readonly HookConcreteClient[] = [
+  "claude",
+  "cursor",
+  "gemini",
+  "windsurf",
+  "antigravity",
+];
 
 export interface NormalizedHookEvent {
-  client: "claude" | "cursor";
+  client: HookConcreteClient;
   phase: "pre" | "post";
   eventName: string;
   sessionId: string;
@@ -19,6 +34,8 @@ export interface NormalizedHookEvent {
   toolInput: Record<string, unknown>;
   shellCommand?: string;
   filePath?: string;
+  /** All file paths referenced as targets by structured file read/write/edit/delete tools. */
+  targetPaths: string[];
   responseTexts: string[];
 }
 
@@ -69,8 +86,99 @@ const CURSOR_POST_EVENTS = new Set([
   "afteragentresponse",
 ]);
 
+const GEMINI_PRE_EVENTS = new Set(["beforetool", "beforeagent", "beforemodel"]);
+const GEMINI_POST_EVENTS = new Set(["aftertool", "afteragent", "aftermodel"]);
+
+const WINDSURF_PRE_EVENTS = new Set([
+  "pre_run_command",
+  "pre_write_code",
+  "pre_read_code",
+  "pre_mcp_tool_use",
+  "pre_user_prompt",
+]);
+
+const WINDSURF_POST_EVENTS = new Set([
+  "post_run_command",
+  "post_write_code",
+  "post_read_code",
+  "post_mcp_tool_use",
+  "post_cascade_response",
+]);
+
+const STRUCTURED_FILE_TOOLS = new Set([
+  "read",
+  "read_file",
+  "view_file",
+  "write",
+  "write_file",
+  "create_file",
+  "edit",
+  "edit_file",
+  "multiedit",
+  "multi_edit",
+  "replace",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "delete_file",
+  "remove_file",
+  "move_file",
+  "rename_file",
+  "copy_file",
+]);
+
+const PATH_FIELD_KEYS = [
+  "file_path",
+  "filePath",
+  "path",
+  "Path",
+  "target_file",
+  "targetFile",
+  "TargetFile",
+  "destination",
+  "dest",
+  "to",
+  "new_path",
+  "newPath",
+  "old_path",
+  "oldPath",
+  "source_path",
+  "sourcePath",
+];
+
+function collectTargetPaths(rawInput: Record<string, unknown>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val: unknown): void => {
+    if (typeof val !== "string") return;
+    const trimmed = val.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+
+  for (const key of PATH_FIELD_KEYS) {
+    push(rawInput[key]);
+  }
+
+  // Handle array-of-edits / array-of-files shapes (MultiEdit, Windsurf edits, etc.)
+  for (const arrKey of ["files", "paths", "edits", "Edits"]) {
+    const arr = rawInput[arrKey];
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (typeof item === "string") {
+        push(item);
+      } else if (isRecord(item)) {
+        for (const key of PATH_FIELD_KEYS) push(item[key]);
+      }
+    }
+  }
+
+  return out;
+}
+
 /**
- * Normalize an incoming JSON payload from Claude Code or Cursor hooks.
+ * Normalize an incoming JSON payload from Claude Code, Cursor, Gemini CLI,
+ * Windsurf Cascade, or Antigravity hooks.
  */
 export function normalizeHookInput(
   raw: unknown,
@@ -80,15 +188,39 @@ export function normalizeHookInput(
   const rawEvent =
     typeof rec["hook_event_name"] === "string"
       ? rec["hook_event_name"]
-      : typeof rec["event"] === "string"
-        ? rec["event"]
-        : "";
+      : typeof rec["hookEventName"] === "string"
+        ? rec["hookEventName"]
+        : typeof rec["agent_action_name"] === "string"
+          ? rec["agent_action_name"]
+          : typeof rec["event"] === "string"
+            ? rec["event"]
+            : "";
   const lowerEvent = rawEvent.toLowerCase();
+  const toolInfo = isRecord(rec["tool_info"]) ? rec["tool_info"] : undefined;
+  const agyToolCall = isRecord(rec["toolCall"]) ? rec["toolCall"] : undefined;
 
   // Detect client dialect
-  let client: "claude" | "cursor";
-  if (preferredClient === "claude" || preferredClient === "cursor") {
+  let client: HookConcreteClient;
+  if (preferredClient !== "auto") {
     client = preferredClient;
+  } else if (
+    typeof rec["agent_action_name"] === "string" ||
+    typeof rec["trajectory_id"] === "string" ||
+    toolInfo !== undefined ||
+    WINDSURF_PRE_EVENTS.has(lowerEvent) ||
+    WINDSURF_POST_EVENTS.has(lowerEvent)
+  ) {
+    client = "windsurf";
+  } else if (
+    agyToolCall !== undefined ||
+    (typeof rec["hookEventName"] === "string" &&
+      (typeof rec["conversationId"] === "string" ||
+        Array.isArray(rec["workspacePaths"]) ||
+        typeof rec["stepIdx"] === "number"))
+  ) {
+    client = "antigravity";
+  } else if (GEMINI_PRE_EVENTS.has(lowerEvent) || GEMINI_POST_EVENTS.has(lowerEvent)) {
+    client = "gemini";
   } else if (
     CURSOR_PRE_EVENTS.has(lowerEvent) ||
     CURSOR_POST_EVENTS.has(lowerEvent) ||
@@ -104,6 +236,10 @@ export function normalizeHookInput(
   let phase: "pre" | "post" = "pre";
   if (
     lowerEvent === "posttooluse" ||
+    lowerEvent === "aftertool" ||
+    WINDSURF_POST_EVENTS.has(lowerEvent) ||
+    CURSOR_POST_EVENTS.has(lowerEvent) ||
+    GEMINI_POST_EVENTS.has(lowerEvent) ||
     lowerEvent.startsWith("post") ||
     lowerEvent.startsWith("after") ||
     rec["tool_response"] !== undefined ||
@@ -113,49 +249,105 @@ export function normalizeHookInput(
   }
 
   const eventName =
-    rawEvent || (client === "claude" ? (phase === "post" ? "PostToolUse" : "PreToolUse") : "beforeShellExecution");
+    rawEvent ||
+    (client === "windsurf"
+      ? phase === "post"
+        ? "post_run_command"
+        : "pre_run_command"
+      : client === "gemini"
+        ? phase === "post"
+          ? "AfterTool"
+          : "BeforeTool"
+        : client === "cursor"
+          ? phase === "post"
+            ? "afterFileEdit"
+            : "beforeShellExecution"
+          : phase === "post"
+            ? "PostToolUse"
+            : "PreToolUse");
 
   const sessionId =
     (typeof rec["session_id"] === "string" && rec["session_id"]) ||
     (typeof rec["conversation_id"] === "string" && rec["conversation_id"]) ||
+    (typeof rec["conversationId"] === "string" && rec["conversationId"]) ||
+    (typeof rec["trajectory_id"] === "string" && rec["trajectory_id"]) ||
     (typeof rec["sessionId"] === "string" && rec["sessionId"]) ||
     "default-hook-session";
 
   const workspaceRoots = Array.isArray(rec["workspace_roots"])
     ? rec["workspace_roots"].filter((x): x is string => typeof x === "string")
-    : [];
+    : Array.isArray(rec["workspacePaths"])
+      ? rec["workspacePaths"].filter((x): x is string => typeof x === "string")
+      : [];
+
   const cwd =
     (typeof rec["cwd"] === "string" && rec["cwd"]) ||
+    (typeof toolInfo?.["cwd"] === "string" && toolInfo["cwd"]) ||
     workspaceRoots[0] ||
     undefined;
 
-  // Normalize tool name & tool input across Claude Code & Cursor shapes
-  const rawInput = isRecord(rec["tool_input"])
+  // Normalize tool name & tool input across all 5 client shapes
+  const rawInput: Record<string, unknown> = isRecord(rec["tool_input"])
     ? { ...rec["tool_input"] }
     : isRecord(rec["input"])
       ? { ...rec["input"] }
-      : {};
+      : isRecord(agyToolCall?.["args"])
+        ? { ...(agyToolCall["args"] as Record<string, unknown>) }
+        : toolInfo
+          ? { ...toolInfo }
+          : {};
+
+  // Unpack Windsurf MCP tool arguments if present inside tool_info
+  if (toolInfo && toolInfo["mcp_tool_arguments"] !== undefined) {
+    const mcpArgs = toolInfo["mcp_tool_arguments"];
+    if (isRecord(mcpArgs)) {
+      Object.assign(rawInput, mcpArgs);
+    } else if (typeof mcpArgs === "string") {
+      try {
+        const parsedArgs = JSON.parse(mcpArgs);
+        if (isRecord(parsedArgs)) Object.assign(rawInput, parsedArgs);
+      } catch {
+        rawInput["mcp_tool_arguments_raw"] = mcpArgs;
+      }
+    }
+  }
 
   let toolName =
     (typeof rec["tool_name"] === "string" && rec["tool_name"]) ||
     (typeof rec["toolName"] === "string" && rec["toolName"]) ||
+    (typeof agyToolCall?.["name"] === "string" && (agyToolCall["name"] as string)) ||
+    (typeof toolInfo?.["mcp_tool_name"] === "string" && (toolInfo["mcp_tool_name"] as string)) ||
     "";
 
   if (!toolName) {
-    if (lowerEvent === "beforeshellexecution" || lowerEvent === "aftershellexecution" || typeof rec["command"] === "string") {
+    if (
+      lowerEvent === "beforeshellexecution" ||
+      lowerEvent === "aftershellexecution" ||
+      lowerEvent === "pre_run_command" ||
+      lowerEvent === "post_run_command" ||
+      typeof rec["command"] === "string" ||
+      typeof toolInfo?.["command_line"] === "string"
+    ) {
       toolName = "Bash";
-    } else if (lowerEvent === "beforereadfile") {
+    } else if (lowerEvent === "beforereadfile" || lowerEvent === "pre_read_code" || lowerEvent === "post_read_code") {
       toolName = "Read";
+    } else if (lowerEvent === "pre_write_code" || lowerEvent === "post_write_code") {
+      toolName = "Write";
     } else if (lowerEvent === "afterfileedit") {
       toolName = "Edit";
+    } else if (lowerEvent === "pre_mcp_tool_use" || lowerEvent === "post_mcp_tool_use") {
+      toolName = "mcp_tool";
     } else {
       toolName = "unknown_tool";
     }
   }
 
-  // Lift top-level Cursor fields into toolInput so DLP/Taint/ShellGuard see uniform inputs
+  // Lift top-level Cursor / Windsurf fields into toolInput so DLP/Taint/PathGuard/ShellGuard see uniform inputs
   if (typeof rec["command"] === "string" && rawInput["command"] === undefined) {
     rawInput["command"] = rec["command"];
+  }
+  if (typeof toolInfo?.["command_line"] === "string" && rawInput["command_line"] === undefined) {
+    rawInput["command_line"] = toolInfo["command_line"];
   }
   if (typeof rec["file_path"] === "string" && rawInput["file_path"] === undefined) {
     rawInput["file_path"] = rec["file_path"];
@@ -164,24 +356,29 @@ export function normalizeHookInput(
     rawInput["content"] = rec["content"];
   }
 
-  const shellCommand =
-    typeof rawInput["command"] === "string"
+  const lowerTool = toolName.trim().toLowerCase();
+  const isStructuredFileOnly = STRUCTURED_FILE_TOOLS.has(lowerTool);
+
+  const shellCommand = isStructuredFileOnly
+    ? undefined
+    : typeof rawInput["command"] === "string"
       ? rawInput["command"]
       : typeof rawInput["cmd"] === "string"
         ? rawInput["cmd"]
-        : undefined;
+        : typeof rawInput["command_line"] === "string"
+          ? rawInput["command_line"]
+          : typeof rawInput["CommandLine"] === "string"
+            ? rawInput["CommandLine"]
+            : undefined;
 
-  const filePath =
-    typeof rawInput["file_path"] === "string"
-      ? rawInput["file_path"]
-      : typeof rawInput["path"] === "string"
-        ? rawInput["path"]
-        : undefined;
+  const targetPaths = collectTargetPaths(rawInput);
+  const filePath = targetPaths[0];
 
   const responseTexts: string[] = [];
   if (rec["tool_response"] !== undefined) extractStringsDeep(rec["tool_response"], responseTexts);
   if (rec["tool_output"] !== undefined) extractStringsDeep(rec["tool_output"], responseTexts);
   if (rec["output"] !== undefined) extractStringsDeep(rec["output"], responseTexts);
+  if (toolInfo?.["output"] !== undefined) extractStringsDeep(toolInfo["output"], responseTexts);
   if (phase === "post" && typeof rec["content"] === "string" && responseTexts.length === 0) {
     responseTexts.push(rec["content"]);
   }
@@ -196,26 +393,92 @@ export function normalizeHookInput(
     toolInput: rawInput,
     shellCommand,
     filePath,
+    targetPaths,
     responseTexts,
   };
 }
 
 /**
- * Format CanaryWire's decision into the exact JSON + exit code expected by the client.
- *
- * Per approved v2.1.0 Design Decision #2:
- * - Claude Code PreToolUse denies default to exit 0 + structured JSON
- *   (`hookSpecificOutput.permissionDecision: "deny"`) so the agent sees the
- *   clear security explanation cleanly; pass `strictExit: true` for exit 2.
+ * Format CanaryWire's decision into the exact JSON + exit code expected by each client:
+ * - Windsurf Cascade: blocks ONLY on Exit Code 2 + stderr message (no stdout JSON required).
+ * - Antigravity: strict protojson (`{ decision: "deny", reason }` or `{}` — zero unknown keys).
+ * - Gemini CLI: `{ decision: "deny", reason, systemMessage }` / `{ decision: "allow", systemMessage? }`.
+ * - Cursor: `{ permission: "deny", user_message, agent_message }` / `{ permission: "allow", agent_message? }`.
+ * - Claude Code: `{ hookSpecificOutput: { hookEventName, permissionDecision: "deny", permissionDecisionReason } }`.
  */
 export function formatHookOutput(
   event: NormalizedHookEvent,
   decision: HookFormatDecision,
   opts: { strictExit?: boolean } = {},
 ): FormattedHookOutput {
+  const reason = decision.reason ?? "Blocked by CanaryWire runtime guard";
+
+  // 1) Windsurf Cascade contract: Exit Code 2 is mandatory to block pre_* hooks
+  if (event.client === "windsurf") {
+    if (!decision.allow) {
+      return {
+        stderrMessage: reason,
+        exitCode: 2,
+      };
+    }
+    return {
+      ...(decision.warningContext ? { stderrMessage: decision.warningContext } : {}),
+      exitCode: 0,
+    };
+  }
+
+  // 2) Antigravity contract: strict protojson deserialization (unknown keys fail open!)
+  if (event.client === "antigravity") {
+    if (!decision.allow) {
+      if (opts.strictExit) {
+        return {
+          stderrMessage: reason,
+          exitCode: 2,
+        };
+      }
+      return {
+        stdoutJson: {
+          decision: "deny",
+          reason,
+        },
+        exitCode: 0,
+      };
+    }
+    return {
+      stdoutJson: {},
+      exitCode: 0,
+    };
+  }
+
+  // 3) Gemini CLI contract (.gemini/settings.json BeforeTool / AfterTool)
+  if (event.client === "gemini") {
+    if (!decision.allow) {
+      if (opts.strictExit) {
+        return {
+          stderrMessage: reason,
+          exitCode: 2,
+        };
+      }
+      return {
+        stdoutJson: {
+          decision: "deny",
+          reason,
+          systemMessage: reason,
+        },
+        exitCode: 0,
+      };
+    }
+    return {
+      stdoutJson: decision.warningContext
+        ? { decision: "allow", systemMessage: decision.warningContext }
+        : { decision: "allow" },
+      exitCode: 0,
+    };
+  }
+
+  // 4) Cursor contract
   if (event.client === "cursor") {
     if (!decision.allow) {
-      const reason = decision.reason ?? "Blocked by CanaryWire runtime guard";
       return {
         stdoutJson: {
           permission: "deny",
@@ -234,9 +497,8 @@ export function formatHookOutput(
     };
   }
 
-  // Claude Code contract
+  // 5) Claude Code contract
   if (!decision.allow) {
-    const reason = decision.reason ?? "Blocked by CanaryWire runtime guard";
     if (opts.strictExit) {
       return {
         stderrMessage: reason,

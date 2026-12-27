@@ -3,6 +3,20 @@
 All notable changes to **CanaryWire** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `v1.0.0`, CanaryWire adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.2.0] - 2026-12-27
+
+### Added
+- **5-Client Native Hook Matrix (`hook-adapter.ts`, `init --hooks`, `--hook-clients`)**:
+  - Extends `canarywire hook` (`--client auto|claude|cursor|gemini|windsurf|antigravity`) and `canarywire init --hooks` / `unwrap` / `doctor` across **Claude Code**, **Cursor**, **Gemini CLI** (`.gemini/settings.json` `BeforeTool`/`AfterTool`), **Windsurf Cascade** (`.windsurf/hooks.json`, enforcing mandatory Exit Code `2` + `stderr` on pre-hook blocks), and **Antigravity** (`.agents/hooks.json`, enforcing strict camelCase protojson responses without unknown keys).
+- **Zero-Sudo User-Space Background Service Manager (`canarywire service`)**:
+  - `canarywire service install | uninstall | status` configures user-level login autostart for `canarywire daemon` without `sudo`/Administrator: macOS `~/Library/LaunchAgents/*.plist` (`launchctl`), Linux `~/.config/systemd/user/canarywire-daemon.service` (`systemctl --user` with container background fallback), and Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` via `reg.exe` (zero inline PowerShell/C# AMSI latency).
+  - `canarywire doctor` now checks `Daemon Autostart` status alongside all 5 native hook clients.
+- **Self-Tamper Guard & Runtime Filesystem Capability Engine (`path-guard.ts`, `shell-guard.ts`, `policy.ts`)**:
+  - Enabled by default (`--no-path-guard` to disable): blocks prompt-injected agents from overwriting or deleting `.canarywirerc.json`, `canarywire.lock.json`, `canarywire.baseline.json`, `~/.canarywire/**`, 5-client hook/MCP configs, `.git/hooks/**`, `.github/workflows/**`, `~/.ssh/**`, and shell startup profiles via structured file tools (`-32005` in MCP `wrap`/`proxy`) or shell redirection / `rm` / `sed -i` (`shell-control-file-tamper`).
+  - Extends `.canarywirerc.json` with optional `runtime` capability rules (`selfTamperGuard`, `fsAllowWrite`, `fsDenyWrite`, `fsDenyRead`, `allowedDomains`, `deniedDomains`) and adds `POST /api/policy/rules` on `canarywire daemon` for persisting rules cleanly.
+- **100% Opt-In Redacted HMAC-Signed Alert Webhooks (`webhook.ts`, `--webhook`, `--webhook-secret-env`)**:
+  - Zero telemetry by default (0 network calls unless `--webhook <url>` or `alerts.webhooks` is explicitly configured); enforces HTTPS on non-loopback endpoints, applies secondary secret & `$HOME` redaction, auto-formats **Slack Block Kit**, **Discord Embeds**, **Feishu/Lark Cards**, or **Generic SIEM JSON**, signs payloads with `X-CanaryWire-Timestamp` + `X-CanaryWire-Signature: sha256=<hmac>`, and enforces 60s sliding-window deduplication + 20-msg/min rate limiting.
+
 ## [2.1.0] - 2026-12-27
 
 ### Added
