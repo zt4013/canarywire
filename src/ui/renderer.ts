@@ -538,12 +538,48 @@ export function renderInitReport(report: InitReport, opts: Pick<RenderOptions, "
     }
   }
 
+  if (report.agentHooks && report.agentHooks.length > 0) {
+    lines.push("");
+    lines.push(paint(`${g.dot} Native AI agent hooks removed:`, ANSI.bold));
+    for (const h of report.agentHooks) {
+      lines.push(`  [REMOVED] ${paint(sanitizeForTerminal(h.path), ANSI.cyan)} ${paint(`(${h.client})`, ANSI.dim)}`);
+    }
+  }
+
+  if (report.remoteRoutes && report.remoteRoutes.length > 0) {
+    lines.push("");
+    lines.push(paint(`${g.dot} Remote MCP URLs restored:`, ANSI.bold));
+    for (const r of report.remoteRoutes) {
+      lines.push(`  [RESTORED] ${paint(r.serverName, ANSI.cyan)} ${paint(`-> ${r.upstreamUrl}`, ANSI.dim)}`);
+    }
+  }
+
   lines.push("");
   if (report.hook.path) {
     const label = report.dryRun ? `Would ${report.hook.status === "updated" ? "update" : "install"}` : report.hook.status;
     lines.push(`${paint(`${g.dot} Git pre-commit hook (${label}):`, ANSI.bold)} ${paint(sanitizeForTerminal(report.hook.path), ANSI.cyan)}`);
   } else if (report.hook.reason) {
     lines.push(paint(`${g.dot} Git pre-commit hook skipped: ${report.hook.reason}`, ANSI.dim));
+  }
+
+  if (report.agentHooks && report.agentHooks.length > 0) {
+    lines.push("");
+    lines.push(paint(`${g.dot} Native AI agent hooks:`, ANSI.bold));
+    for (const h of report.agentHooks) {
+      lines.push(
+        `  [${h.status.toUpperCase()}] ${paint(sanitizeForTerminal(h.path), ANSI.cyan)} ${paint(`(${h.client}: ${h.events.join(", ")})`, ANSI.dim)}`,
+      );
+    }
+  }
+
+  if (report.remoteRoutes && report.remoteRoutes.length > 0) {
+    lines.push("");
+    lines.push(paint(`${g.dot} Remote MCP daemon routes:`, ANSI.bold));
+    for (const r of report.remoteRoutes) {
+      lines.push(
+        `  [${r.action.toUpperCase()}] ${paint(`/mcp/${r.slug}`, ANSI.cyan)} ${paint(`-> ${r.upstreamUrl}`, ANSI.dim)}`,
+      );
+    }
   }
 
   if (report.policyCreated) {
@@ -609,6 +645,22 @@ export function renderUnwrapReport(report: UnwrapReport, opts: Pick<RenderOption
       if (c.serversChanged.length > 0) {
         lines.push(`    ${paint(g.arrow, ANSI.dim)} Restored: ${c.serversChanged.join(", ")}`);
       }
+    }
+  }
+
+  if (report.agentHooks && report.agentHooks.length > 0) {
+    lines.push("");
+    lines.push(paint(`${g.dot} Native AI agent hooks removed:`, ANSI.bold));
+    for (const h of report.agentHooks) {
+      lines.push(`  [REMOVED] ${paint(sanitizeForTerminal(h.path), ANSI.cyan)} ${paint(`(${h.client})`, ANSI.dim)}`);
+    }
+  }
+
+  if (report.remoteRoutes && report.remoteRoutes.length > 0) {
+    lines.push("");
+    lines.push(paint(`${g.dot} Remote MCP URLs restored:`, ANSI.bold));
+    for (const r of report.remoteRoutes) {
+      lines.push(`  [RESTORED] ${paint(r.serverName, ANSI.cyan)} ${paint(`-> ${r.upstreamUrl}`, ANSI.dim)}`);
     }
   }
 

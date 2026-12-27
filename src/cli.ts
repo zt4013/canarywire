@@ -7,10 +7,12 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runInternalDemoFixture } from "./demo-fixture-runner";
 import { runDaemon } from "./commands/daemon";
+import { runHook } from "./commands/hook";
 import { runDoctor, runInit, runUnwrap } from "./commands/init";
 import type { WrapLauncher } from "./commands/init";
 import { runLock } from "./commands/lock";
 import { runProxy } from "./commands/proxy";
+import type { HookClientKind } from "./core/hook-adapter";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runTrap } from "./commands/trap";
 import { runVerify } from "./commands/verify";
@@ -24,6 +26,8 @@ import {
   loadConfigFile,
   writeBaselineFile,
 } from "./core/policy";
+import { parseRouteFlag } from "./core/routes";
+import type { ProxyRouteRecord } from "./core/routes";
 import type { Severity } from "./core/types";
 import { SEVERITY_ORDER } from "./core/types";
 import type { OsSandboxMode } from "./sandbox/os-sandbox";
@@ -57,6 +61,7 @@ USAGE
   canarywire trap [--demo | -- <cmd...>]  Run an MCP server/script inside the canary egress sandbox
   canarywire wrap [options] -- <cmd...>   Transparent stdio MCP runtime firewall & egress guard
   canarywire proxy [options] <url>        Local Streamable HTTP / SSE MCP reverse proxy firewall
+  canarywire hook [options]               Native AI agent hook guard (Claude Code / Cursor stdin JSON)
   canarywire daemon [options]             Local control plane & live Web Dashboard (--mode prompt)
   canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
   canarywire verify [path] [options]      Verify against canarywire.lock.json (exit 2 on drift)
@@ -136,9 +141,25 @@ PROXY OPTIONS
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
 
+HOOK OPTIONS
+  --client <kind>        Hook protocol dialect: auto | claude | cursor (default: auto)
+  --mode <mode>          Enforcement mode: block | audit | prompt (default: block)
+  --dlp <action>         Outbound tool-arg DLP: block | audit | off (inherits --mode)
+  --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
+  --no-taint             Disable cross-tool session taint tracking (enabled by default)
+  --no-shell-guard       Disable built-in Bash / shell exfiltration & pipe-to-shell guard
+  --strict-exit          Return exit code 2 (stderr) on deny instead of JSON permissionDecision
+  --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
+  --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
+  --audit-log <file>     Append structured NDJSON runtime security events to a file
+  --quiet                Suppress stderr alert banners
+
 DAEMON OPTIONS
   --port <n>             Local dashboard & IPC port (default: 8788)
   --host <addr>          Local bind address (default: 127.0.0.1)
+  --route <slug=url>     Mount a remote MCP server at /mcp/<slug> (repeatable)
+  --routes-file <file>   Custom routes registry JSON (default: ~/.canarywire/routes.json)
+  --no-notify            Disable native desktop notifications on --mode prompt
   --audit-log <file>     Append all aggregated NDJSON events to a file
   --quiet                Suppress stderr startup/prompt banners
 
@@ -162,11 +183,15 @@ LOCK / VERIFY OPTIONS
 INIT / UNWRAP / DOCTOR OPTIONS
   [path]                 Target project directory or MCP config file (default: current directory)
   --global               Include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
+  --hooks                In \`init\`, install Claude Code & Cursor native hooks (\`canarywire hook\`)
+  --proxy-remote         In \`init\`, register remote HTTP/SSE MCP servers on daemon \`/mcp/<slug>\`
+  --isolate              In \`init\`, include \`--isolate\` OS-sandbox flag in wrapped stdio entries
+  --all-guards           In \`init\`, shorthand for \`--hooks --proxy-remote --isolate\`
   --hook-only            In \`init\`, only install/update the Git pre-commit hook
   --wrap-only            In \`init\`, only wrap stdio MCP server configs
   --keep-hook            In \`unwrap\`, keep the Git pre-commit hook intact
   --dry-run              Preview all planned config/hook changes without writing to disk
-  --mode <mode>          Wrap mode for \`init\`: block | sanitize | audit (default: block)
+  --mode <mode>          Wrap mode for \`init\`: block | sanitize | audit | prompt (default: block)
   --launcher <bin>       Launcher written to MCP configs: canarywire | npx (default: canarywire)
   --with-baseline        In \`init\`, create .canarywirerc.json + initial canarywire.baseline.json
   --json                 Machine-readable JSON output
@@ -309,8 +334,14 @@ async function main(argv: string[]): Promise<number> {
         upstream: { type: "string" },
         port: { type: "string" },
         host: { type: "string" },
+        route: { type: "string", multiple: true },
+        "routes-file": { type: "string" },
+        "no-notify": { type: "boolean" },
         header: { type: "string", multiple: true },
         "no-network-guard": { type: "boolean" },
+        "no-shell-guard": { type: "boolean" },
+        "strict-exit": { type: "boolean" },
+        client: { type: "string" },
         "audit-log": { type: "string" },
         quiet: { type: "boolean" },
         live: { type: "boolean" },
@@ -320,6 +351,9 @@ async function main(argv: string[]): Promise<number> {
         "public-key": { type: "string" },
         "require-signature": { type: "boolean" },
         global: { type: "boolean" },
+        hooks: { type: "boolean" },
+        "proxy-remote": { type: "boolean" },
+        "all-guards": { type: "boolean" },
         "hook-only": { type: "boolean" },
         "wrap-only": { type: "boolean" },
         "keep-hook": { type: "boolean" },
@@ -357,6 +391,7 @@ async function main(argv: string[]): Promise<number> {
     command !== "trap" &&
     command !== "wrap" &&
     command !== "proxy" &&
+    command !== "hook" &&
     command !== "daemon" &&
     command !== "lock" &&
     command !== "verify" &&
@@ -399,10 +434,15 @@ async function main(argv: string[]): Promise<number> {
       return 64;
     }
     try {
+      const allGuards = Boolean(values["all-guards"]);
       const report = runInit({
         target: positionals[1],
         cwd: process.cwd(),
         global: Boolean(values.global),
+        hooks: allGuards || Boolean(values.hooks),
+        proxyRemote: allGuards || Boolean(values["proxy-remote"]),
+        isolate: allGuards || Boolean(values.isolate),
+        routesPath: values["routes-file"],
         hookOnly: Boolean(values["hook-only"]),
         wrapOnly: Boolean(values["wrap-only"]),
         dryRun: Boolean(values["dry-run"]),
@@ -431,6 +471,7 @@ async function main(argv: string[]): Promise<number> {
         cwd: process.cwd(),
         global: Boolean(values.global),
         keepHook: Boolean(values["keep-hook"]),
+        routesPath: values["routes-file"],
         dryRun: Boolean(values["dry-run"]),
         redact: !values["no-redact"],
       });
@@ -450,6 +491,7 @@ async function main(argv: string[]): Promise<number> {
     try {
       const report = runDoctor({
         cwd: process.cwd(),
+        routesPath: values["routes-file"],
         redact: !values["no-redact"],
         isSea: isSeaBinary(),
       });
@@ -626,16 +668,87 @@ async function main(argv: string[]): Promise<number> {
     }
   }
 
+  if (command === "hook") {
+    const clientRaw = values.client ?? "auto";
+    if (clientRaw !== "auto" && clientRaw !== "claude" && clientRaw !== "cursor") {
+      process.stderr.write("--client must be one of: auto, claude, cursor\n");
+      return 64;
+    }
+
+    const hookModeRaw = values.mode ?? "block";
+    if (!WRAP_MODES.has(hookModeRaw)) {
+      process.stderr.write("--mode must be one of: block, sanitize, audit, prompt\n");
+      return 64;
+    }
+
+    const dlpRaw = values.dlp;
+    if (dlpRaw !== undefined && !DLP_ACTIONS.has(dlpRaw)) {
+      process.stderr.write("--dlp must be one of: block, redact, audit, off\n");
+      return 64;
+    }
+
+    const promptTimeoutMs = values["prompt-timeout"] ? Number(values["prompt-timeout"]) : 30_000;
+    if (!Number.isFinite(promptTimeoutMs) || promptTimeoutMs <= 0) {
+      process.stderr.write("--prompt-timeout must be a positive number\n");
+      return 64;
+    }
+
+    let dlpPatterns: DlpCustomPattern[];
+    try {
+      dlpPatterns = parseDlpPatterns(values["dlp-pattern"]);
+    } catch (e) {
+      process.stderr.write(`${(e as Error).message}\n`);
+      return 64;
+    }
+
+    try {
+      return await runHook({
+        client: clientRaw as HookClientKind,
+        mode: hookModeRaw as WrapMode,
+        dlp: dlpRaw as DlpAction | undefined,
+        dlpPatterns,
+        taint: !values["no-taint"],
+        shellGuard: !values["no-shell-guard"],
+        strictExit: Boolean(values["strict-exit"]),
+        daemonUrl: values.daemon,
+        daemonToken: values["daemon-token"],
+        promptTimeoutMs,
+        auditLogPath: values["audit-log"],
+        quiet: Boolean(values.quiet),
+      });
+    } catch (e) {
+      process.stderr.write(`canarywire hook: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
+
   if (command === "daemon") {
     const portNum = values.port !== undefined ? Number(values.port) : 8788;
     if (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
       process.stderr.write("--port must be an integer between 0 and 65535\n");
       return 64;
     }
+    const cliRoutes: ProxyRouteRecord[] = [];
+    try {
+      for (const rawRoute of values.route ?? []) {
+        const parsedRoute = parseRouteFlag(rawRoute);
+        cliRoutes.push({
+          ...parsedRoute,
+          mode: (values.mode as WrapMode | undefined) ?? "block",
+          createdAt: new Date().toISOString(),
+        });
+      }
+    } catch (e) {
+      process.stderr.write(`${(e as Error).message}\n`);
+      return 64;
+    }
     try {
       return await runDaemon({
         host: values.host ?? "127.0.0.1",
         port: portNum,
+        routesPath: values["routes-file"],
+        routes: cliRoutes,
+        notify: !values["no-notify"],
         auditLogPath: values["audit-log"],
         quiet: Boolean(values.quiet),
       });

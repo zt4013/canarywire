@@ -3,6 +3,22 @@
 All notable changes to **CanaryWire** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `v1.0.0`, CanaryWire adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2026-12-27
+
+### Added
+- **Native AI Agent Hook Guard (`canarywire hook`)**:
+  - Intercepts built-in tools (`Bash`, `Read`, `Write`, `Edit`, `WebFetch`, MCP) for **Claude Code** (`PreToolUse` / `PostToolUse`) and **Cursor** (`beforeShellExecution` / `beforeMCPExecution` / `beforeReadFile` / `afterFileEdit`) via `stdin`/`stdout` JSON (`--client auto|claude|cursor`, `--strict-exit`).
+  - Built-in **Shell Guard (`shell-guard.ts`)** blocks pipe-to-shell downloads, direct `.env` / `~/.ssh` uploads, env-dump egress, and reverse shells while keeping everyday local commands friction-free.
+  - `PostToolUse` inspects returned outputs for hidden `U+E0000` Unicode Tags & indirect prompt injection, injecting `additionalContext` / `agent_message` warnings.
+  - Dual-tier zero-plaintext cross-invocation taint persistence: in-memory daemon RAM (`/api/hook/taint/observe`, `/api/hook/taint/check`) when `canarywire daemon` is running, falling back seamlessly to a local `0600` keyed HMAC-SHA256 blind fingerprint cache (`src/core/taint-store.ts`).
+- **Split-Exfil & Transformed Taint Hardening (`taint.ts`)**:
+  - Adds detection for `reversed`, `rot13`, `base64url`, 3-offset aligned Base64, bounded `gzip-base64`, delimiter-obfuscated strings, and cross-call chunked exfiltration (`split-chunk`) with strict multi-call coverage thresholds to prevent false positives.
+- **Daemon Multi-Upstream Reverse Proxy Router, Notifications & Audit Export (`daemon.ts`, `routes.ts`)**:
+  - Mounts multiple remote Streamable HTTP / Legacy SSE MCP servers under a single `canarywire daemon` at `http://127.0.0.1:8788/mcp/<slug>` (`~/.canarywire/routes.json`, `--route slug=url`, `/api/routes`), stripping `X-CanaryWire-Token` before upstream forwarding and prefix-rewriting Legacy SSE `event: endpoint`.
+  - Adds `/api/events/export?format=json|html` (strict-CSP dark export), Live Shield search box & mounted routes panel, Browser Notification API + audible chime + tab title alert, and macOS/Linux OS prompt notifications (`--no-notify` to disable).
+- **Unified Onboarding (`init --hooks --proxy-remote --isolate --all-guards`, `unwrap`, `doctor`)**:
+  - Idempotently installs/restores Claude Code & Cursor native hooks and rewritten daemon remote MCP URLs (always preserving pre-existing user hooks and original URLs), with `Agent Native Hooks` and `Daemon Proxy Routes` diagnostics in `canarywire doctor`.
+
 ## [2.0.0] - 2026-12-25
 
 ### Added

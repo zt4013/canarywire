@@ -42,7 +42,9 @@ export interface WrapAuditEvent {
     | "tools-list-poison"
     | "tool-output-poison"
     | "egress"
-    | "ssrf-blocked";
+    | "ssrf-blocked"
+    | "shell-guard"
+    | "hook-output-poison";
   action: "blocked" | "sanitized" | "audited" | "allowed";
   severity: Severity;
   summary: string;

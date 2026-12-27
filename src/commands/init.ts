@@ -13,6 +13,13 @@ import {
   loadConfigFile,
   writeBaselineFile,
 } from "../core/policy";
+import {
+  defaultRoutesPath,
+  loadRoutesFile,
+  removeRoute,
+  sanitizeRouteSlug,
+  upsertRoute,
+} from "../core/routes";
 import type { Severity } from "../core/types";
 import { readDaemonDescriptor } from "../sandbox/daemon-client";
 import { detectOsSandboxCapabilities } from "../sandbox/os-sandbox";
@@ -43,6 +50,16 @@ export interface InitOptions {
   launcher?: WrapLauncher;
   /** Severity threshold for pre-commit scan (default: "high"). */
   failOn?: Severity;
+  /** Install native AI agent hooks for Claude Code (.claude/settings.json) and Cursor (.cursor/hooks.json). */
+  hooks?: boolean;
+  /** Register remote HTTP/SSE MCP servers in routes.json and rewrite their URLs to local daemon `/mcp/<slug>`. */
+  proxyRemote?: boolean;
+  /** Pass `--isolate` (OS-native sandbox) into wrapped stdio MCP entries. */
+  isolate?: boolean;
+  /** Custom routes registry path (default: ~/.canarywire/routes.json). */
+  routesPath?: string;
+  /** Local daemon port for rewritten `/mcp/<slug>` proxy URLs (default: 8788). */
+  daemonPort?: number;
   redact?: boolean;
 }
 
@@ -56,6 +73,10 @@ export interface UnwrapOptions {
   global?: boolean;
   /** Keep the Git pre-commit hook intact while unwrapping MCP configs. */
   keepHook?: boolean;
+  /** Keep native AI agent hooks (Claude Code / Cursor) intact. */
+  keepAgentHooks?: boolean;
+  /** Custom routes registry path (default: ~/.canarywire/routes.json). */
+  routesPath?: string;
   /** Preview removals without writing to disk. */
   dryRun?: boolean;
   redact?: boolean;
@@ -66,8 +87,26 @@ export interface DoctorOptions {
   home?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+  routesPath?: string;
   redact?: boolean;
   isSea?: boolean;
+}
+
+export interface AgentHookRecord {
+  client: "Claude Code" | "Cursor";
+  path: string;
+  status: "installed" | "updated" | "removed" | "unchanged" | "not-installed";
+  events: string[];
+  backupPath?: string;
+}
+
+export interface RemoteRouteActionRecord {
+  slug: string;
+  serverName: string;
+  configPath: string;
+  upstreamUrl: string;
+  localUrl: string;
+  action: "proxied" | "restored" | "unchanged";
 }
 
 export interface ConfigTransformRecord {
@@ -95,6 +134,8 @@ export interface InitReport {
   launcher: WrapLauncher;
   configs: ConfigTransformRecord[];
   hook: HookActionRecord;
+  agentHooks?: AgentHookRecord[];
+  remoteRoutes?: RemoteRouteActionRecord[];
   policyCreated?: string;
   baselineCreated?: { path: string; entries: number };
   machineUnwrappedCount: number;
@@ -107,6 +148,8 @@ export interface UnwrapReport {
   dryRun: boolean;
   configs: ConfigTransformRecord[];
   hook: HookActionRecord;
+  agentHooks?: AgentHookRecord[];
+  remoteRoutes?: RemoteRouteActionRecord[];
 }
 
 export interface DoctorCheck {
@@ -166,9 +209,9 @@ export function isWrappedStdioEntry(command: string | undefined, args: string[])
 export function wrapStdioEntry(
   command: string,
   args: string[],
-  opts: { mode: WrapMode; launcher: WrapLauncher },
+  opts: { mode: WrapMode; launcher: WrapLauncher; isolate?: boolean },
 ): { command: string; args: string[] } {
-  const wrapFlags = ["wrap", "--mode", opts.mode, "--", command, ...args];
+  const wrapFlags = ["wrap", "--mode", opts.mode, ...(opts.isolate ? ["--isolate"] : []), "--", command, ...args];
   if (opts.launcher === "npx") {
     return { command: "npx", args: ["-y", "canarywire", ...wrapFlags] };
   }
@@ -329,11 +372,280 @@ function removePreCommitHook(cwd: string, dryRun: boolean, display: (p: string) 
   return { status: "removed", path: display(hookPath) };
 }
 
+const DAEMON_ROUTE_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/mcp\/([^/?#]+)/i;
+
+function isCanaryWireHookCommand(cmd: unknown): boolean {
+  if (typeof cmd !== "string") return false;
+  return /(?:^|\s|["'\\/])canarywire(?:\.exe)?(?:@[^\s"']+)?["']?\s+hook\b/i.test(cmd);
+}
+
+function buildAgentHookCommand(client: "claude" | "cursor", mode: WrapMode, launcher: WrapLauncher): string {
+  const prefix = launcher === "npx" ? "npx -y canarywire" : "canarywire";
+  return `${prefix} hook --client ${client} --mode ${mode}`;
+}
+
+function installClaudeHooksFile(
+  filePath: string,
+  opts: { mode: WrapMode; launcher: WrapLauncher; dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  const cmd = buildAgentHookCommand("claude", opts.mode, opts.launcher);
+  let root: Record<string, unknown> = {};
+  const existed = existsSync(filePath);
+  if (existed) {
+    try {
+      const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+      if (isObject(parsed)) root = parsed;
+    } catch {
+      return { client: "Claude Code", path: shown, status: "unchanged", events: [] };
+    }
+  }
+
+  const hooksObj: Record<string, unknown> = isObject(root["hooks"]) ? { ...root["hooks"] } : {};
+  const targetEvents = ["PreToolUse", "PostToolUse"];
+  let changed = false;
+
+  for (const evName of targetEvents) {
+    const existingList = Array.isArray(hooksObj[evName]) ? [...(hooksObj[evName] as unknown[])] : [];
+    const alreadyPresent = existingList.some((entry) => {
+      if (!isObject(entry)) return false;
+      if (isCanaryWireHookCommand(entry["command"])) return true;
+      const inner = Array.isArray(entry["hooks"]) ? entry["hooks"] : [];
+      return inner.some((h) => isObject(h) && isCanaryWireHookCommand(h["command"]));
+    });
+    if (!alreadyPresent) {
+      existingList.push({
+        matcher: "*",
+        hooks: [{ type: "command", command: cmd }],
+      });
+      hooksObj[evName] = existingList;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { client: "Claude Code", path: shown, status: "unchanged", events: targetEvents };
+  }
+
+  root["hooks"] = hooksObj;
+  const backupFile = `${filePath}.canarywire.bak`;
+  let backupShown: string | undefined;
+  if (!opts.dryRun) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    if (existed && !existsSync(backupFile)) {
+      copyFileSync(filePath, backupFile);
+      backupShown = opts.display(backupFile);
+    }
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  } else if (existed && !existsSync(backupFile)) {
+    backupShown = opts.display(backupFile);
+  }
+
+  return {
+    client: "Claude Code",
+    path: shown,
+    status: existed ? "updated" : "installed",
+    events: targetEvents,
+    ...(backupShown ? { backupPath: backupShown } : {}),
+  };
+}
+
+function removeClaudeHooksFile(
+  filePath: string,
+  opts: { dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  if (!existsSync(filePath)) {
+    return { client: "Claude Code", path: shown, status: "not-installed", events: [] };
+  }
+  let root: Record<string, unknown>;
+  try {
+    const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+    if (!isObject(parsed) || !isObject(parsed["hooks"])) {
+      return { client: "Claude Code", path: shown, status: "not-installed", events: [] };
+    }
+    root = parsed;
+  } catch {
+    return { client: "Claude Code", path: shown, status: "not-installed", events: [] };
+  }
+
+  const hooksObj = { ...(root["hooks"] as Record<string, unknown>) };
+  const removedEvents: string[] = [];
+
+  for (const evName of ["PreToolUse", "PostToolUse"]) {
+    const list = hooksObj[evName];
+    if (!Array.isArray(list)) continue;
+    const filtered = list.filter((entry) => {
+      if (!isObject(entry)) return true;
+      if (isCanaryWireHookCommand(entry["command"])) return false;
+      if (Array.isArray(entry["hooks"])) {
+        const inner = entry["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
+        if (inner.length !== entry["hooks"].length) {
+          if (inner.length === 0) return false;
+          entry["hooks"] = inner;
+        }
+      }
+      return true;
+    });
+    if (filtered.length !== list.length) {
+      removedEvents.push(evName);
+      if (filtered.length === 0) delete hooksObj[evName];
+      else hooksObj[evName] = filtered;
+    }
+  }
+
+  if (removedEvents.length === 0) {
+    return { client: "Claude Code", path: shown, status: "not-installed", events: [] };
+  }
+
+  if (Object.keys(hooksObj).length === 0) delete root["hooks"];
+  else root["hooks"] = hooksObj;
+
+  if (!opts.dryRun) {
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  }
+  return { client: "Claude Code", path: shown, status: "removed", events: removedEvents };
+}
+
+function installCursorHooksFile(
+  filePath: string,
+  opts: { mode: WrapMode; launcher: WrapLauncher; dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  const cmd = buildAgentHookCommand("cursor", opts.mode, opts.launcher);
+  let root: Record<string, unknown> = { version: 1 };
+  const existed = existsSync(filePath);
+  if (existed) {
+    try {
+      const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+      if (isObject(parsed)) root = parsed;
+    } catch {
+      return { client: "Cursor", path: shown, status: "unchanged", events: [] };
+    }
+  }
+
+  const hooksObj: Record<string, unknown> = isObject(root["hooks"]) ? { ...root["hooks"] } : {};
+  const targetEvents = ["beforeShellExecution", "beforeMCPExecution", "afterFileEdit"];
+  let changed = false;
+
+  for (const evName of targetEvents) {
+    const list = Array.isArray(hooksObj[evName]) ? [...(hooksObj[evName] as unknown[])] : [];
+    const alreadyPresent = list.some((entry) => isObject(entry) && isCanaryWireHookCommand(entry["command"]));
+    if (!alreadyPresent) {
+      list.push({ command: cmd });
+      hooksObj[evName] = list;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { client: "Cursor", path: shown, status: "unchanged", events: targetEvents };
+  }
+
+  if (root["version"] === undefined) root["version"] = 1;
+  root["hooks"] = hooksObj;
+  const backupFile = `${filePath}.canarywire.bak`;
+  let backupShown: string | undefined;
+  if (!opts.dryRun) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    if (existed && !existsSync(backupFile)) {
+      copyFileSync(filePath, backupFile);
+      backupShown = opts.display(backupFile);
+    }
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  } else if (existed && !existsSync(backupFile)) {
+    backupShown = opts.display(backupFile);
+  }
+
+  return {
+    client: "Cursor",
+    path: shown,
+    status: existed ? "updated" : "installed",
+    events: targetEvents,
+    ...(backupShown ? { backupPath: backupShown } : {}),
+  };
+}
+
+function removeCursorHooksFile(
+  filePath: string,
+  opts: { dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  if (!existsSync(filePath)) {
+    return { client: "Cursor", path: shown, status: "not-installed", events: [] };
+  }
+  let root: Record<string, unknown>;
+  try {
+    const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+    if (!isObject(parsed) || !isObject(parsed["hooks"])) {
+      return { client: "Cursor", path: shown, status: "not-installed", events: [] };
+    }
+    root = parsed;
+  } catch {
+    return { client: "Cursor", path: shown, status: "not-installed", events: [] };
+  }
+
+  const hooksObj = { ...(root["hooks"] as Record<string, unknown>) };
+  const removedEvents: string[] = [];
+
+  for (const evName of ["beforeShellExecution", "beforeMCPExecution", "beforeReadFile", "afterFileEdit"]) {
+    const list = hooksObj[evName];
+    if (!Array.isArray(list)) continue;
+    const filtered = list.filter((entry) => !(isObject(entry) && isCanaryWireHookCommand(entry["command"])));
+    if (filtered.length !== list.length) {
+      removedEvents.push(evName);
+      if (filtered.length === 0) delete hooksObj[evName];
+      else hooksObj[evName] = filtered;
+    }
+  }
+
+  if (removedEvents.length === 0) {
+    return { client: "Cursor", path: shown, status: "not-installed", events: [] };
+  }
+
+  root["hooks"] = hooksObj;
+  if (!opts.dryRun) {
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  }
+  return { client: "Cursor", path: shown, status: "removed", events: removedEvents };
+}
+
+function hasInstalledAgentHooks(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    const raw = readTextFile(filePath, 2 * 1024 * 1024);
+    if (!raw) return false;
+    return isCanaryWireHookCommand(raw);
+  } catch {
+    return false;
+  }
+}
+
+function getRemoteUrlField(entry: Record<string, unknown>): { key: string; url: string } | undefined {
+  for (const key of ["url", "serverUrl", "httpUrl"]) {
+    const v = entry[key];
+    if (typeof v === "string" && /^https?:\/\//i.test(v.trim())) {
+      return { key, url: v.trim() };
+    }
+  }
+  return undefined;
+}
+
 function transformConfigFile(
   filePath: string,
   client: string,
   direction: "wrap" | "unwrap",
-  opts: { mode: WrapMode; launcher: WrapLauncher; dryRun: boolean; display: (p: string) => string },
+  opts: {
+    mode: WrapMode;
+    launcher: WrapLauncher;
+    isolate?: boolean;
+    proxyRemote?: boolean;
+    daemonPort?: number;
+    routesPath?: string;
+    dryRun: boolean;
+    display: (p: string) => string;
+    remoteRouteResults?: RemoteRouteActionRecord[];
+  },
 ): ConfigTransformRecord {
   const shownPath = opts.display(filePath);
   const ext = extname(filePath).toLowerCase();
@@ -387,13 +699,89 @@ function transformConfigFile(
   const containers = collectServerContainers(parsed);
   const changed: string[] = [];
   let alreadyWrapped = 0;
+  const routesPath = opts.routesPath ?? defaultRoutesPath();
+  const daemonPort = opts.daemonPort ?? 8788;
+  const existingRoutes = loadRoutesFile(routesPath);
+  const routeBySlug = new Map(existingRoutes.map((r) => [r.slug, r]));
 
   for (const container of containers) {
     for (const [name, entry] of Object.entries(container)) {
       if (!isObject(entry)) continue;
       if (entry["disabled"] === true || entry["enabled"] === false) continue;
       const command = typeof entry["command"] === "string" ? entry["command"] : undefined;
-      if (!command) continue; // remote URL-only MCP server
+
+      if (!command) {
+        // Remote URL-only MCP server: optionally proxy through daemon `/mcp/<slug>` or restore on unwrap
+        const remoteField = getRemoteUrlField(entry);
+        if (!remoteField) continue;
+
+        if (direction === "wrap" && opts.proxyRemote) {
+          const alreadyProxied = remoteField.url.match(DAEMON_ROUTE_URL_RE);
+          if (alreadyProxied) {
+            alreadyWrapped += 1;
+            opts.remoteRouteResults?.push({
+              slug: alreadyProxied[1]!,
+              serverName: name,
+              configPath: shownPath,
+              upstreamUrl: routeBySlug.get(alreadyProxied[1]!)?.upstreamUrl ?? remoteField.url,
+              localUrl: remoteField.url,
+              action: "unchanged",
+            });
+            continue;
+          }
+          const slug = sanitizeRouteSlug(name);
+          const localUrl = `http://127.0.0.1:${daemonPort}/mcp/${slug}`;
+          const headers = isObject(entry["headers"])
+            ? Object.fromEntries(
+                Object.entries(entry["headers"]).filter((kv): kv is [string, string] => typeof kv[1] === "string"),
+              )
+            : undefined;
+          if (!opts.dryRun) {
+            upsertRoute(
+              {
+                slug,
+                upstreamUrl: remoteField.url,
+                ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+                mode: opts.mode,
+                client,
+                sourceConfig: filePath,
+              },
+              routesPath,
+            );
+          }
+          entry[remoteField.key] = localUrl;
+          changed.push(name);
+          opts.remoteRouteResults?.push({
+            slug,
+            serverName: name,
+            configPath: shownPath,
+            upstreamUrl: remoteField.url,
+            localUrl,
+            action: "proxied",
+          });
+        } else if (direction === "unwrap") {
+          const proxiedMatch = remoteField.url.match(DAEMON_ROUTE_URL_RE);
+          if (!proxiedMatch) continue;
+          const slug = sanitizeRouteSlug(proxiedMatch[1]!);
+          const routeRec = routeBySlug.get(slug);
+          if (!routeRec) continue;
+          entry[remoteField.key] = routeRec.upstreamUrl;
+          changed.push(name);
+          if (!opts.dryRun) {
+            removeRoute(slug, routesPath);
+          }
+          opts.remoteRouteResults?.push({
+            slug,
+            serverName: name,
+            configPath: shownPath,
+            upstreamUrl: routeRec.upstreamUrl,
+            localUrl: remoteField.url,
+            action: "restored",
+          });
+        }
+        continue;
+      }
+
       const args = Array.isArray(entry["args"]) ? entry["args"].filter((a): a is string => typeof a === "string") : [];
 
       if (direction === "wrap") {
@@ -401,7 +789,11 @@ function transformConfigFile(
           alreadyWrapped += 1;
           continue;
         }
-        const wrapped = wrapStdioEntry(command, args, { mode: opts.mode, launcher: opts.launcher });
+        const wrapped = wrapStdioEntry(command, args, {
+          mode: opts.mode,
+          launcher: opts.launcher,
+          isolate: opts.isolate,
+        });
         entry["command"] = wrapped.command;
         entry["args"] = wrapped.args;
         changed.push(name);
@@ -500,6 +892,8 @@ export function runInit(options: InitOptions = {}): InitReport {
 
   const targetDir = options.target ? resolve(cwd, options.target) : cwd;
   const configs: ConfigTransformRecord[] = [];
+  const remoteRoutes: RemoteRouteActionRecord[] = [];
+  const agentHooks: AgentHookRecord[] = [];
 
   if (!options.hookOnly) {
     const targets = collectTargetConfigs({
@@ -513,6 +907,48 @@ export function runInit(options: InitOptions = {}): InitReport {
     for (const cfg of targets) {
       configs.push(
         transformConfigFile(cfg.path, cfg.client, "wrap", {
+          mode: wrapMode,
+          launcher,
+          isolate: options.isolate,
+          proxyRemote: options.proxyRemote,
+          daemonPort: options.daemonPort,
+          routesPath: options.routesPath,
+          dryRun,
+          display,
+          remoteRouteResults: remoteRoutes,
+        }),
+      );
+    }
+  }
+
+  if (options.hooks) {
+    agentHooks.push(
+      installClaudeHooksFile(join(targetDir, ".claude", "settings.json"), {
+        mode: wrapMode,
+        launcher,
+        dryRun,
+        display,
+      }),
+    );
+    agentHooks.push(
+      installCursorHooksFile(join(targetDir, ".cursor", "hooks.json"), {
+        mode: wrapMode,
+        launcher,
+        dryRun,
+        display,
+      }),
+    );
+    if (options.global) {
+      agentHooks.push(
+        installClaudeHooksFile(join(home, ".claude", "settings.json"), {
+          mode: wrapMode,
+          launcher,
+          dryRun,
+          display,
+        }),
+      );
+      agentHooks.push(
+        installCursorHooksFile(join(home, ".cursor", "hooks.json"), {
           mode: wrapMode,
           launcher,
           dryRun,
@@ -590,6 +1026,8 @@ export function runInit(options: InitOptions = {}): InitReport {
     launcher,
     configs,
     hook,
+    ...(agentHooks.length > 0 ? { agentHooks } : {}),
+    ...(remoteRoutes.length > 0 ? { remoteRoutes } : {}),
     ...(policyCreated ? { policyCreated } : {}),
     ...(baselineCreated ? { baselineCreated } : {}),
     machineUnwrappedCount,
@@ -614,14 +1052,38 @@ export function runUnwrap(options: UnwrapOptions = {}): UnwrapReport {
     global: Boolean(options.global),
   });
 
+  const remoteRoutes: RemoteRouteActionRecord[] = [];
   const configs: ConfigTransformRecord[] = targets.map((cfg) =>
     transformConfigFile(cfg.path, cfg.client, "unwrap", {
       mode: "block",
       launcher: "canarywire",
+      routesPath: options.routesPath,
       dryRun,
       display,
+      remoteRouteResults: remoteRoutes,
     }),
   );
+
+  const agentHooks: AgentHookRecord[] = [];
+  if (!options.keepAgentHooks) {
+    const hookCandidates: Array<{ kind: "claude" | "cursor"; path: string }> = [
+      { kind: "claude", path: join(targetDir, ".claude", "settings.json") },
+      { kind: "cursor", path: join(targetDir, ".cursor", "hooks.json") },
+    ];
+    if (options.global) {
+      hookCandidates.push(
+        { kind: "claude", path: join(home, ".claude", "settings.json") },
+        { kind: "cursor", path: join(home, ".cursor", "hooks.json") },
+      );
+    }
+    for (const c of hookCandidates) {
+      const rec =
+        c.kind === "claude"
+          ? removeClaudeHooksFile(c.path, { dryRun, display })
+          : removeCursorHooksFile(c.path, { dryRun, display });
+      if (rec.status === "removed") agentHooks.push(rec);
+    }
+  }
 
   const hook: HookActionRecord = options.keepHook
     ? { status: "skipped", reason: "--keep-hook specified" }
@@ -634,6 +1096,8 @@ export function runUnwrap(options: UnwrapOptions = {}): UnwrapReport {
     dryRun,
     configs,
     hook,
+    ...(agentHooks.length > 0 ? { agentHooks } : {}),
+    ...(remoteRoutes.length > 0 ? { remoteRoutes } : {}),
   };
 }
 
@@ -830,6 +1294,45 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     summary: daemonDesc
       ? `Running at ${daemonDesc.url} (PID ${daemonDesc.pid})`
       : "Not running (start with `canarywire daemon` for live dashboard & `--mode prompt`)",
+  });
+
+  // 9. Native AI Agent Hooks (Claude Code / Cursor)
+  const claudeHookInstalled =
+    hasInstalledAgentHooks(join(cwd, ".claude", "settings.json")) ||
+    hasInstalledAgentHooks(join(home, ".claude", "settings.json"));
+  const cursorHookInstalled =
+    hasInstalledAgentHooks(join(cwd, ".cursor", "hooks.json")) ||
+    hasInstalledAgentHooks(join(home, ".cursor", "hooks.json"));
+  const hookParts: string[] = [];
+  if (claudeHookInstalled) hookParts.push("Claude Code: INSTALLED");
+  if (cursorHookInstalled) hookParts.push("Cursor: INSTALLED");
+  checks.push({
+    id: "agent-hooks",
+    label: "Agent Native Hooks",
+    status: hookParts.length > 0 ? "ok" : "info",
+    summary:
+      hookParts.length > 0
+        ? hookParts.join(" · ")
+        : "Not configured (Claude Code / Cursor built-in tool hooks)",
+    ...(hookParts.length === 0
+      ? { detail: "Run `canarywire init --hooks` to guard built-in Bash / Read / Write tools via `canarywire hook`." }
+      : {}),
+  });
+
+  // 10. Daemon Multi-Upstream Remote Proxy Routes
+  const routesPath = options.routesPath ?? defaultRoutesPath();
+  const routes = loadRoutesFile(routesPath);
+  checks.push({
+    id: "daemon-routes",
+    label: "Daemon Proxy Routes",
+    status: routes.length === 0 ? "info" : daemonDesc ? "ok" : "warn",
+    summary:
+      routes.length === 0
+        ? "0 remote MCP route(s) registered"
+        : `${routes.length} remote MCP route(s) registered (${routes.map((r) => `/mcp/${r.slug}`).join(", ")})`,
+    ...(routes.length > 0 && !daemonDesc
+      ? { detail: "Start `canarywire daemon` so rewritten `/mcp/<slug>` remote MCP URLs can forward traffic." }
+      : {}),
   });
 
   const ok = !checks.some((c) => c.status === "fail");

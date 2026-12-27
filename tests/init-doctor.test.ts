@@ -209,4 +209,113 @@ describe("canarywire init, unwrap, and doctor", () => {
     expect(docJson.ok).toBe(true);
     expect(docJson.checks.length).toBeGreaterThanOrEqual(5);
   });
+
+  it("supports v2.1.0 init --hooks --proxy-remote --isolate, doctor checks, and clean unwrap restoration", () => {
+    const repo = makeTempDir();
+    const fakeHome = makeTempDir();
+    const routesPath = join(fakeHome, "routes.json");
+    gitInit(repo);
+
+    // Pre-existing user Claude Code hook & Cursor hook that must be preserved!
+    mkdirSync(join(repo, ".claude"), { recursive: true });
+    writeFileSync(
+      join(repo, ".claude", "settings.json"),
+      JSON.stringify(
+        {
+          hooks: {
+            PreToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "echo user-claude-hook" }] }],
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+
+    const mcpPath = join(repo, ".mcp.json");
+    writeFileSync(
+      mcpPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            localFs: { command: "npx", args: ["-y", "fs-mcp"] },
+            githubRemote: { url: "https://mcp.github.example/mcp" },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+
+    // 1. init with --hooks --proxy-remote --isolate
+    const res = runInit({
+      cwd: repo,
+      home: fakeHome,
+      hooks: true,
+      proxyRemote: true,
+      isolate: true,
+      routesPath,
+      mode: "prompt",
+    });
+
+    expect(res.agentHooks?.map((h) => h.client)).toEqual(["Claude Code", "Cursor"]);
+    expect(res.remoteRoutes?.[0]).toMatchObject({
+      slug: "githubremote",
+      upstreamUrl: "https://mcp.github.example/mcp",
+      localUrl: "http://127.0.0.1:8788/mcp/githubremote",
+      action: "proxied",
+    });
+
+    const mcpAfter = JSON.parse(readFileSync(mcpPath, "utf8")) as {
+      mcpServers: {
+        localFs: { command: string; args: string[] };
+        githubRemote: { url: string };
+      };
+    };
+    expect(mcpAfter.mcpServers.localFs.args).toContain("--isolate");
+    expect(mcpAfter.mcpServers.githubRemote.url).toBe("http://127.0.0.1:8788/mcp/githubremote");
+
+    const claudeAfter = readFileSync(join(repo, ".claude", "settings.json"), "utf8");
+    expect(claudeAfter).toContain("echo user-claude-hook");
+    expect(claudeAfter).toContain("canarywire hook --client claude --mode prompt");
+
+    const cursorAfter = readFileSync(join(repo, ".cursor", "hooks.json"), "utf8");
+    expect(cursorAfter).toContain("canarywire hook --client cursor --mode prompt");
+
+    // 2. Re-running init is idempotent (no duplicate hooks or double-proxied routes)
+    const second = runInit({
+      cwd: repo,
+      home: fakeHome,
+      hooks: true,
+      proxyRemote: true,
+      isolate: true,
+      routesPath,
+    });
+    expect(second.agentHooks?.every((h) => h.status === "unchanged")).toBe(true);
+    expect(second.remoteRoutes?.[0]?.action).toBe("unchanged");
+
+    // 3. Doctor detects installed Agent Native Hooks and registered Daemon Proxy Routes
+    const doc = runDoctor({ cwd: repo, home: fakeHome, routesPath });
+    expect(doc.checks.find((c) => c.id === "agent-hooks")?.status).toBe("ok");
+    expect(doc.checks.find((c) => c.id === "daemon-routes")?.summary).toContain("/mcp/githubremote");
+
+    // 4. Unwrap restores original remote URL, stdio command, and strips ONLY CanaryWire hooks
+    const unwrapped = runUnwrap({ cwd: repo, home: fakeHome, routesPath });
+    expect(unwrapped.remoteRoutes?.[0]?.action).toBe("restored");
+    expect(unwrapped.agentHooks?.map((h) => h.status)).toEqual(["removed", "removed"]);
+
+    const mcpRestored = JSON.parse(readFileSync(mcpPath, "utf8")) as {
+      mcpServers: {
+        localFs: { command: string; args: string[] };
+        githubRemote: { url: string };
+      };
+    };
+    expect(mcpRestored.mcpServers.localFs).toEqual({ command: "npx", args: ["-y", "fs-mcp"] });
+    expect(mcpRestored.mcpServers.githubRemote.url).toBe("https://mcp.github.example/mcp");
+
+    const claudeRestored = readFileSync(join(repo, ".claude", "settings.json"), "utf8");
+    expect(claudeRestored).toContain("echo user-claude-hook");
+    expect(claudeRestored).not.toContain("canarywire hook");
+  });
 });

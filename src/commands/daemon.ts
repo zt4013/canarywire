@@ -3,6 +3,17 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
+import type { DlpAction } from "../core/dlp";
+import {
+  defaultRoutesPath,
+  loadRoutesFile,
+  removeRoute as removePersistedRoute,
+  sanitizeRouteSlug,
+  upsertRoute,
+  validateUpstreamHttpUrl,
+} from "../core/routes";
+import type { ProxyRouteRecord } from "../core/routes";
+import { SessionTaintTracker } from "../core/taint";
 import type { TaintSummary } from "../core/taint";
 import {
   defaultDaemonStatePath,
@@ -14,8 +25,14 @@ import type {
   ApprovalRequestInput,
   ApprovalRequestRecord,
   DaemonTelemetryPayload,
+  DaemonTransport,
+  HookTaintCheckRequest,
+  HookTaintObserveRequest,
 } from "../sandbox/daemon-client";
+import { sendPromptNotification } from "../sandbox/notifier";
 import type { WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
+import { createMcpProxyHandler } from "./proxy";
+import type { McpProxyHandler } from "./proxy";
 import { packageVersion } from "./scan";
 
 /**
@@ -41,6 +58,10 @@ export interface DaemonOptions {
   statePath?: string;
   registerState?: boolean;
   auditLogPath?: string;
+  routesPath?: string;
+  routes?: ProxyRouteRecord[];
+  /** Enable best-effort native OS desktop notification when `--mode prompt` fires (default: true unless quiet). */
+  notify?: boolean;
   quiet?: boolean;
   stderr?: NodeJS.WritableStream;
   maxEvents?: number;
@@ -49,7 +70,7 @@ export interface DaemonOptions {
 export interface DaemonSessionRecord {
   sessionId: string;
   sessionName: string;
-  transport: "stdio" | "http-proxy";
+  transport: DaemonTransport;
   mode: WrapMode;
   firstSeenAt: string;
   lastSeenAt: string;
@@ -62,8 +83,19 @@ export interface DaemonEventEnvelope {
   id: string;
   sessionId: string;
   sessionName: string;
-  transport: "stdio" | "http-proxy";
+  transport: DaemonTransport;
   event: WrapAuditEvent;
+}
+
+export interface DaemonRouteView {
+  slug: string;
+  localUrl: string;
+  upstreamUrl: string;
+  mode: WrapMode;
+  dlp: DlpAction;
+  tainted: boolean;
+  eventsCount: number;
+  client?: string;
 }
 
 export interface DaemonStateSnapshot {
@@ -72,6 +104,7 @@ export interface DaemonStateSnapshot {
   sessions: DaemonSessionRecord[];
   events: DaemonEventEnvelope[];
   pendingApprovals: ApprovalRequestRecord[];
+  routes: DaemonRouteView[];
 }
 
 export interface DaemonServer {
@@ -82,7 +115,19 @@ export interface DaemonServer {
   statePath: string;
   getState: () => DaemonStateSnapshot;
   resolveApproval: (id: string, decision: ApprovalDecision) => boolean;
+  mountRoute: (route: Omit<ProxyRouteRecord, "createdAt"> & { createdAt?: string }) => DaemonRouteView;
+  unmountRoute: (slug: string) => boolean;
   close: () => Promise<void>;
+}
+
+interface MountedRouteEntry {
+  record: ProxyRouteRecord;
+  handler: McpProxyHandler;
+}
+
+interface HookTaintSessionEntry {
+  tracker: SessionTaintTracker;
+  lastSeenMs: number;
 }
 
 interface PendingApprovalEntry {
@@ -95,7 +140,67 @@ const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8788;
 const DEFAULT_MAX_EVENTS = 500;
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_HOOK_TAINT_SESSIONS = 128;
+const HOOK_TAINT_TTL_MS = 4 * 60 * 60 * 1000;
 const ALLOWED_DECISIONS = new Set<ApprovalDecision>(["allow_once", "allow_session", "deny"]);
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderEventsExportHtml(events: DaemonEventEnvelope[], version: string, querySummary: string): string {
+  const rows = events
+    .slice()
+    .reverse()
+    .map(
+      (item) => `<tr>
+  <td class="mono">${escapeHtml(item.event.ts)}</td>
+  <td><span class="badge b-${escapeHtml(item.event.action)}">${escapeHtml(item.event.action)}</span></td>
+  <td><span class="badge b-${escapeHtml(item.event.severity)}">${escapeHtml(item.event.severity)}</span></td>
+  <td class="mono">${escapeHtml(item.event.kind)}</td>
+  <td class="mono">${escapeHtml(item.sessionName)}</td>
+  <td><strong>${escapeHtml(item.event.summary)}</strong><div class="mono muted">${escapeHtml(item.event.detail)}</div></td>
+</tr>`,
+    )
+    .join("\n");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>CanaryWire Audit Export · v${escapeHtml(version)}</title>
+<style>
+  body { margin: 0; padding: 24px; background: #0b0f17; color: #e5edf8; font-family: ui-sans-serif, system-ui, sans-serif; }
+  h1 { margin: 0 0 6px; font-size: 20px; color: #f5b942; }
+  .meta { color: #8a9bb5; font-size: 13px; margin-bottom: 18px; }
+  table { width: 100%; border-collapse: collapse; background: #111827; border: 1px solid #243047; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid #243047; text-align: left; vertical-align: top; font-size: 13px; }
+  th { background: #162033; text-transform: uppercase; font-size: 11px; letter-spacing: .06em; color: #8a9bb5; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-word; }
+  .muted { color: #8a9bb5; margin-top: 4px; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; }
+  .b-critical, .b-blocked { background: rgba(248,113,113,.2); color: #f87171; }
+  .b-high, .b-sanitized { background: rgba(251,191,36,.2); color: #fbbf24; }
+  .b-medium, .b-audited { background: rgba(56,189,248,.2); color: #38bdf8; }
+  .b-low, .b-allowed { background: rgba(52,211,153,.2); color: #34d399; }
+</style>
+</head>
+<body>
+  <h1>CANARYWIRE LIVE SHIELD — AUDIT TIMELINE EXPORT</h1>
+  <div class="meta">Version ${escapeHtml(version)} · Exported ${escapeHtml(new Date().toISOString())} · ${events.length} event(s) ${querySummary ? "· Filter: " + escapeHtml(querySummary) : ""}</div>
+  <table>
+    <thead><tr><th>Time</th><th>Action</th><th>Severity</th><th>Kind</th><th>Session</th><th>Summary &amp; Detail</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="6" class="muted">No matching events.</td></tr>'}</tbody>
+  </table>
+</body>
+</html>`;
+}
 
 function formatHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -311,6 +416,7 @@ function renderDashboardHtml(token: string, version: string): string {
 <main>
   <section class="stats">
     <div class="stat"><div class="label">Active Sessions</div><div class="value" id="stSessions">0</div></div>
+    <div class="stat"><div class="label">Mounted Routes</div><div class="value" id="stRoutes" style="color:var(--cyan)">0</div></div>
     <div class="stat"><div class="label">Pending Prompts</div><div class="value" id="stPending" style="color:var(--amber)">0</div></div>
     <div class="stat"><div class="label">Tainted Sessions</div><div class="value" id="stTainted" style="color:var(--red)">0</div></div>
     <div class="stat"><div class="label">Blocked Actions</div><div class="value" id="stBlocked" style="color:var(--red)">0</div></div>
@@ -320,27 +426,43 @@ function renderDashboardHtml(token: string, version: string): string {
   <section class="panel" id="approvalsPanel">
     <div class="panel-header">
       <h2>Interactive Approvals Queue (--mode prompt)</h2>
-      <span class="muted mono" style="font-size:11px">Fail-closed on timeout</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button id="notifyBtn" style="font-size:11px;padding:4px 10px">Enable Desktop Alerts</button>
+        <span class="muted mono" style="font-size:11px">Fail-closed on timeout</span>
+      </div>
     </div>
     <div class="panel-body" id="approvalsBody"><div class="empty">No pending approval prompts.</div></div>
   </section>
 
   <div class="grid-2">
-    <section class="panel">
-      <div class="panel-header"><h2>Sessions &amp; Taint Radar</h2></div>
-      <div class="panel-body" id="sessionsBody"><div class="empty">No wrapped MCP sessions connected yet.</div></div>
-    </section>
+    <div style="display:grid;gap:20px">
+      <section class="panel">
+        <div class="panel-header"><h2>Sessions &amp; Taint Radar</h2></div>
+        <div class="panel-body" id="sessionsBody"><div class="empty">No wrapped MCP or hook sessions connected yet.</div></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header"><h2>Mounted Remote Proxy Routes</h2><span class="muted mono" style="font-size:11px">/mcp/&lt;slug&gt;</span></div>
+        <div class="panel-body" id="routesBody"><div class="empty">No remote routes mounted (use --route slug=url or init --proxy-remote).</div></div>
+      </section>
+    </div>
 
     <section class="panel">
       <div class="panel-header">
         <h2>Live Security Event Stream</h2>
-        <div class="filters" id="filterBar">
-          <button data-filter="all" class="active">All</button>
-          <button data-filter="blocked">Blocked</button>
-          <button data-filter="taint">Taint</button>
-          <button data-filter="dlp">DLP</button>
-          <button data-filter="rugpull">Rug-Pull</button>
-          <button data-filter="ssrf">SSRF</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input id="searchBox" type="search" placeholder="Search events..." style="background:#0b0f17;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:5px 10px;font-size:12px;width:165px" />
+          <div class="filters" id="filterBar">
+            <button data-filter="all" class="active">All</button>
+            <button data-filter="blocked">Blocked</button>
+            <button data-filter="taint">Taint</button>
+            <button data-filter="dlp">DLP</button>
+            <button data-filter="shell">Shell</button>
+            <button data-filter="rugpull">Rug-Pull</button>
+            <button data-filter="ssrf">SSRF</button>
+          </div>
+          <button id="exportJsonBtn" style="font-size:11px;padding:5px 9px">Export JSON</button>
+          <button id="exportHtmlBtn" style="font-size:11px;padding:5px 9px">Export HTML</button>
         </div>
       </div>
       <div class="panel-body" id="eventsBody"><div class="empty">Waiting for live events…</div></div>
@@ -349,7 +471,8 @@ function renderDashboardHtml(token: string, version: string): string {
 </main>
 <script>
 const TOKEN = ${safeTokenJson};
-const state = { sessions: [], events: [], pendingApprovals: [], filter: "all" };
+const BASE_TITLE = document.title;
+const state = { sessions: [], routes: [], events: [], pendingApprovals: [], filter: "all", query: "" };
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -357,6 +480,50 @@ function esc(s) {
 
 function fmtTime(ts) {
   try { return new Date(ts).toLocaleTimeString(); } catch { return ""; }
+}
+
+function playPing() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.26);
+  } catch {}
+}
+
+function notifyApproval(a) {
+  playPing();
+  try {
+    if ("Notification" in window && Notification.permission === "granted") {
+      new Notification("CanaryWire Prompt: " + a.summary, { body: a.sessionName + " — " + a.detail });
+    }
+  } catch {}
+}
+
+async function exportEvents(fmt) {
+  const qs = new URLSearchParams({ format: fmt });
+  if (state.query) qs.set("q", state.query);
+  if (state.filter === "blocked") qs.set("action", "blocked");
+  const res = await fetch("/api/events/export?" + qs.toString(), {
+    headers: { "X-CanaryWire-Token": TOKEN }
+  });
+  if (!res.ok) return;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "canarywire-audit." + fmt;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function resolveApproval(id, decision) {
@@ -371,10 +538,12 @@ function render() {
   const blockedCount = state.events.filter((e) => e.event.action === "blocked").length;
   const taintedCount = state.sessions.filter((s) => s.taint && s.taint.tainted).length;
   document.getElementById("stSessions").textContent = String(state.sessions.length);
+  document.getElementById("stRoutes").textContent = String(state.routes.length);
   document.getElementById("stPending").textContent = String(state.pendingApprovals.length);
   document.getElementById("stTainted").textContent = String(taintedCount);
   document.getElementById("stBlocked").textContent = String(blockedCount);
   document.getElementById("stEvents").textContent = String(state.events.length);
+  document.title = state.pendingApprovals.length > 0 ? "[" + state.pendingApprovals.length + " PENDING] " + BASE_TITLE : BASE_TITLE;
 
   const ab = document.getElementById("approvalsBody");
   if (state.pendingApprovals.length === 0) {
@@ -403,7 +572,7 @@ function render() {
 
   const sb = document.getElementById("sessionsBody");
   if (state.sessions.length === 0) {
-    sb.innerHTML = '<div class="empty">No wrapped MCP sessions connected yet.</div>';
+    sb.innerHTML = '<div class="empty">No wrapped MCP or hook sessions connected yet.</div>';
   } else {
     sb.innerHTML = state.sessions.map((s) => {
       const tainted = s.taint && s.taint.tainted;
@@ -421,13 +590,35 @@ function render() {
     }).join("");
   }
 
+  const rb = document.getElementById("routesBody");
+  if (state.routes.length === 0) {
+    rb.innerHTML = '<div class="empty">No remote routes mounted (use --route slug=url or init --proxy-remote).</div>';
+  } else {
+    rb.innerHTML = state.routes.map((r) => {
+      return '<div class="session-item">' +
+        '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">' +
+          '<strong class="mono">/mcp/' + esc(r.slug) + '</strong>' +
+          '<span class="badge ' + (r.tainted ? 'b-tainted' : 'b-clean') + '">' + (r.tainted ? 'TAINTED' : esc(r.mode)) + '</span>' +
+        '</div>' +
+        '<div class="mono muted" style="margin-top:4px;word-break:break-all">' + esc(r.upstreamUrl) + '</div>' +
+        '<div class="mono muted" style="margin-top:3px">dlp=' + esc(r.dlp) + ' · events=' + r.eventsCount + (r.client ? ' · ' + esc(r.client) : '') + '</div>' +
+      '</div>';
+    }).join("");
+  }
+
+  const q = state.query.trim().toLowerCase();
   const filtered = state.events.filter((item) => {
     const ev = item.event;
-    if (state.filter === "blocked") return ev.action === "blocked";
-    if (state.filter === "taint") return ev.kind === "taint-exfil" || ev.kind === "taint-source";
-    if (state.filter === "dlp") return ev.kind === "tool-call-dlp";
-    if (state.filter === "rugpull") return ev.kind === "tools-list-rugpull" || ev.kind === "tools-list-poison";
-    if (state.filter === "ssrf") return ev.kind === "ssrf-blocked" || ev.kind === "egress";
+    if (state.filter === "blocked" && ev.action !== "blocked") return false;
+    if (state.filter === "taint" && ev.kind !== "taint-exfil" && ev.kind !== "taint-source") return false;
+    if (state.filter === "dlp" && ev.kind !== "tool-call-dlp") return false;
+    if (state.filter === "shell" && ev.kind !== "shell-guard" && ev.kind !== "hook-output-poison") return false;
+    if (state.filter === "rugpull" && ev.kind !== "tools-list-rugpull" && ev.kind !== "tools-list-poison") return false;
+    if (state.filter === "ssrf" && ev.kind !== "ssrf-blocked" && ev.kind !== "egress") return false;
+    if (q) {
+      const hay = (item.sessionName + " " + ev.kind + " " + ev.summary + " " + ev.detail).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   }).slice(-150).reverse();
 
@@ -449,6 +640,16 @@ function render() {
   }
 }
 
+document.getElementById("searchBox").addEventListener("input", (e) => {
+  state.query = e.target.value || "";
+  render();
+});
+document.getElementById("exportJsonBtn").addEventListener("click", () => exportEvents("json"));
+document.getElementById("exportHtmlBtn").addEventListener("click", () => exportEvents("html"));
+document.getElementById("notifyBtn").addEventListener("click", () => {
+  if ("Notification" in window) Notification.requestPermission();
+});
+
 document.getElementById("filterBar").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-filter]");
   if (!btn) return;
@@ -468,6 +669,7 @@ function connect() {
   es.addEventListener("init", (m) => {
     const d = JSON.parse(m.data);
     state.sessions = d.sessions || [];
+    state.routes = d.routes || [];
     state.events = d.events || [];
     state.pendingApprovals = d.pendingApprovals || [];
     render();
@@ -484,8 +686,14 @@ function connect() {
     else state.sessions.unshift(s);
     render();
   });
+  es.addEventListener("routes-update", (m) => {
+    state.routes = JSON.parse(m.data) || [];
+    render();
+  });
   es.addEventListener("approval-request", (m) => {
-    state.pendingApprovals.unshift(JSON.parse(m.data));
+    const rec = JSON.parse(m.data);
+    state.pendingApprovals.unshift(rec);
+    notifyApproval(rec);
     render();
   });
   es.addEventListener("approval-resolved", (m) => {
@@ -519,10 +727,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
   const sessions = new Map<string, DaemonSessionRecord>();
   const events: DaemonEventEnvelope[] = [];
   const pendingApprovals = new Map<string, PendingApprovalEntry>();
+  const mountedRoutes = new Map<string, MountedRouteEntry>();
+  const hookTaintSessions = new Map<string, HookTaintSessionEntry>();
   const sseClients = new Set<ServerResponse>();
+  const notifyEnabled = opts.notify !== undefined ? opts.notify : !opts.quiet;
   let eventSeq = 1;
   let approvalSeq = 1;
   let boundPort = requestedPort;
+  let daemonOrigin = `http://${formatHost(host)}:${requestedPort}`;
 
   const broadcast = (eventName: string, data: unknown): void => {
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -539,12 +751,240 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
     }
   };
 
+  const toRouteViews = (): DaemonRouteView[] =>
+    [...mountedRoutes.values()].map((m) => ({
+      slug: m.record.slug,
+      localUrl: `${daemonOrigin}/mcp/${m.record.slug}`,
+      upstreamUrl: m.handler.upstreamUrl,
+      mode: m.handler.mode,
+      dlp: m.handler.dlp,
+      tainted: m.handler.getTaintSummary().tainted,
+      eventsCount: m.handler.events.length,
+      ...(m.record.client ? { client: m.record.client } : {}),
+    }));
+
+  const ingestTelemetry = (body: DaemonTelemetryPayload): void => {
+    const now = new Date().toISOString();
+    const existing = sessions.get(body.sessionId);
+    const transport: DaemonTransport =
+      body.transport === "http-proxy" ? "http-proxy" : body.transport === "hook" ? "hook" : "stdio";
+    const sessionRec: DaemonSessionRecord = existing ?? {
+      sessionId: body.sessionId,
+      sessionName: body.sessionName || body.sessionId,
+      transport,
+      mode: body.mode || "block",
+      firstSeenAt: now,
+      lastSeenAt: now,
+      eventCount: 0,
+      blockedCount: 0,
+      taint: { tainted: false, tokenCount: 0, sources: [] },
+    };
+
+    sessionRec.lastSeenAt = now;
+    if (body.sessionName) sessionRec.sessionName = body.sessionName;
+    if (body.mode) sessionRec.mode = body.mode;
+    if (body.taint) sessionRec.taint = body.taint;
+
+    if (body.event) {
+      sessionRec.eventCount++;
+      if (body.event.action === "blocked") sessionRec.blockedCount++;
+      const envelope: DaemonEventEnvelope = {
+        id: `ev-${eventSeq++}`,
+        sessionId: sessionRec.sessionId,
+        sessionName: sessionRec.sessionName,
+        transport: sessionRec.transport,
+        event: body.event,
+      };
+      events.push(envelope);
+      if (events.length > maxEvents) events.shift();
+      broadcast("event", envelope);
+
+      if (auditLogPath) {
+        try {
+          appendFileSync(auditLogPath, JSON.stringify(envelope) + "\n", "utf8");
+        } catch {
+          /* ignore log write errors */
+        }
+      }
+    }
+
+    sessions.set(sessionRec.sessionId, sessionRec);
+    broadcast("session-update", sessionRec);
+  };
+
+  const enqueueApproval = (
+    input: ApprovalRequestInput,
+    onClientClose?: (cancel: () => void) => void,
+  ): Promise<{ id: string; decision: ApprovalDecision; status: ApprovalRequestRecord["status"] }> => {
+    const timeoutMs =
+      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+        ? Math.max(500, Math.min(300_000, input.timeoutMs))
+        : 30_000;
+    const id = `apr-${approvalSeq++}-${randomBytes(4).toString("hex")}`;
+    const nowMs = Date.now();
+    const record: ApprovalRequestRecord = {
+      ...input,
+      id,
+      timeoutMs,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + timeoutMs).toISOString(),
+      status: "pending",
+    };
+
+    return new Promise((resolveDone) => {
+      const timer = setTimeout(() => {
+        resolveApproval(id, "deny", true);
+      }, timeoutMs);
+
+      pendingApprovals.set(id, {
+        record,
+        timer,
+        resolve: (decision) => resolveDone({ id, decision, status: record.status }),
+      });
+
+      broadcast("approval-request", record);
+      sendPromptNotification({
+        title: `CanaryWire Prompt (${record.severity.toUpperCase()})`,
+        body: `${record.sessionName}: ${record.summary}`,
+        enabled: notifyEnabled,
+      });
+
+      if (!opts.quiet) {
+        try {
+          stderr.write(
+            `[canarywire daemon] [PROMPT ${id}] [${record.severity.toUpperCase()}] ${record.summary} — ${record.detail} (timeout ${Math.round(timeoutMs / 1000)}s)\n`,
+          );
+        } catch {
+          /* ignore */
+        }
+      }
+
+      onClientClose?.(() => {
+        if (pendingApprovals.has(id)) {
+          resolveApproval(id, "deny", true);
+        }
+      });
+    });
+  };
+
+  const getOrCreateHookTracker = (sessionId: string): SessionTaintTracker => {
+    const now = Date.now();
+    // Opportunistic TTL eviction
+    if (hookTaintSessions.size >= MAX_HOOK_TAINT_SESSIONS) {
+      for (const [k, v] of hookTaintSessions.entries()) {
+        if (now - v.lastSeenMs > HOOK_TAINT_TTL_MS) hookTaintSessions.delete(k);
+      }
+      if (hookTaintSessions.size >= MAX_HOOK_TAINT_SESSIONS) {
+        const oldest = hookTaintSessions.keys().next().value;
+        if (oldest !== undefined) hookTaintSessions.delete(oldest);
+      }
+    }
+    const existing = hookTaintSessions.get(sessionId);
+    if (existing && now - existing.lastSeenMs <= HOOK_TAINT_TTL_MS) {
+      existing.lastSeenMs = now;
+      return existing.tracker;
+    }
+    const tracker = new SessionTaintTracker();
+    hookTaintSessions.set(sessionId, { tracker, lastSeenMs: now });
+    return tracker;
+  };
+
+  const mountRoute = (input: Omit<ProxyRouteRecord, "createdAt"> & { createdAt?: string }): DaemonRouteView => {
+    validateUpstreamHttpUrl(input.upstreamUrl);
+    const slug = sanitizeRouteSlug(input.slug);
+    const prev = mountedRoutes.get(slug);
+    if (prev) prev.handler.close();
+
+    const record: ProxyRouteRecord = {
+      ...input,
+      slug,
+      createdAt: input.createdAt ?? new Date().toISOString(),
+    };
+    const routeSessionName = `route:${slug}`;
+    const routeMode: WrapMode = record.mode ?? "block";
+
+    let routeHandlerRef: McpProxyHandler | undefined;
+    const handler = createMcpProxyHandler({
+      upstreamUrl: record.upstreamUrl,
+      headers: record.headers,
+      mode: routeMode,
+      dlp: record.dlp,
+      taint: record.taint,
+      allowTools: record.allowTools,
+      denyTools: record.denyTools,
+      lockfilePath: record.lockfilePath,
+      serverKey: record.serverKey,
+      sessionName: routeSessionName,
+      mountPrefix: `/mcp/${slug}`,
+      localOrigin: daemonOrigin,
+      disableDaemonClient: true,
+      quiet: opts.quiet,
+      stderr,
+      requestApproval:
+        routeMode === "prompt"
+          ? async (req) => {
+              const res = await enqueueApproval({
+                sessionId: routeHandlerRef?.sessionId ?? `route-${slug}`,
+                sessionName: routeSessionName,
+                transport: "http-proxy",
+                ...req,
+              });
+              return res.decision;
+            }
+          : undefined,
+      onAudit: (ev) => {
+        ingestTelemetry({
+          sessionId: routeHandlerRef?.sessionId ?? `route-${slug}`,
+          sessionName: routeSessionName,
+          transport: "http-proxy",
+          mode: routeMode,
+          event: ev,
+          taint: routeHandlerRef?.getTaintSummary(),
+        });
+        broadcast("routes-update", toRouteViews());
+      },
+    });
+    routeHandlerRef = handler;
+    mountedRoutes.set(slug, { record, handler });
+
+    ingestTelemetry({
+      sessionId: handler.sessionId,
+      sessionName: routeSessionName,
+      transport: "http-proxy",
+      mode: routeMode,
+      taint: handler.getTaintSummary(),
+    });
+    broadcast("routes-update", toRouteViews());
+
+    return {
+      slug,
+      localUrl: `${daemonOrigin}/mcp/${slug}`,
+      upstreamUrl: handler.upstreamUrl,
+      mode: handler.mode,
+      dlp: handler.dlp,
+      tainted: handler.getTaintSummary().tainted,
+      eventsCount: handler.events.length,
+      ...(record.client ? { client: record.client } : {}),
+    };
+  };
+
+  const unmountRoute = (slug: string): boolean => {
+    const clean = sanitizeRouteSlug(slug);
+    const entry = mountedRoutes.get(clean);
+    if (!entry) return false;
+    entry.handler.close();
+    mountedRoutes.delete(clean);
+    broadcast("routes-update", toRouteViews());
+    return true;
+  };
+
   const getState = (): DaemonStateSnapshot => ({
     version,
     startedAt,
     sessions: [...sessions.values()],
     events: [...events],
     pendingApprovals: [...pendingApprovals.values()].map((p) => p.record),
+    routes: toRouteViews(),
   });
 
   const resolveApproval = (id: string, decision: ApprovalDecision, expired = false): boolean => {
@@ -585,6 +1025,22 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
     const parsedUrl = new URL(req.url ?? "/", `http://${formatHost(host)}:${boundPort}`);
     const pathname = parsedUrl.pathname;
 
+    // Mounted multi-upstream remote MCP reverse-proxy routes: /mcp/<slug> and /mcp/<slug>/...
+    // Intentionally isolated from daemon /api/* auth; X-CanaryWire-Token is stripped before upstream fetch.
+    const routeMatch = pathname.match(/^\/mcp\/([^/]+)(\/.*)?$/);
+    if (routeMatch) {
+      const slug = sanitizeRouteSlug(decodeURIComponent(routeMatch[1]!));
+      const mounted = mountedRoutes.get(slug);
+      if (!mounted) {
+        sendJson(res, 404, { error: `CanaryWire daemon: unknown mounted MCP route "/mcp/${slug}"` });
+        return;
+      }
+      const subPath = routeMatch[2] || "/";
+      const overrideUrl = `${subPath}${parsedUrl.search}`;
+      await mounted.handler.handleRequest(req, res, overrideUrl);
+      return;
+    }
+
     // Dashboard HTML (localhost only)
     if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
       const html = renderDashboardHtml(token, version);
@@ -607,6 +1063,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         version,
         uptimeMs: Date.now() - startedMs,
         sessionsCount: sessions.size,
+        routesCount: mountedRoutes.size,
         pendingApprovalsCount: pendingApprovals.size,
         eventsCount: events.length,
       });
@@ -614,8 +1071,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
     }
 
     // CSRF protection for mutating API endpoints
-    if (method === "POST" && !isAllowedOriginHeader(req.headers["origin"], host, boundPort)) {
-      sendJson(res, 403, { error: "Cross-origin POST rejected by CanaryWire daemon" });
+    if ((method === "POST" || method === "DELETE") && !isAllowedOriginHeader(req.headers["origin"], host, boundPort)) {
+      sendJson(res, 403, { error: "Cross-origin request rejected by CanaryWire daemon" });
       return;
     }
 
@@ -630,6 +1087,166 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
 
     if (method === "GET" && pathname === "/api/state") {
       sendJson(res, 200, getState());
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/routes") {
+      sendJson(res, 200, { routes: toRouteViews() });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/routes") {
+      let body: Partial<ProxyRouteRecord> & { persist?: boolean };
+      try {
+        body = (await readJsonBody(req)) as Partial<ProxyRouteRecord> & { persist?: boolean };
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      if (!body || typeof body.slug !== "string" || typeof body.upstreamUrl !== "string") {
+        sendJson(res, 400, { error: "Missing slug or upstreamUrl" });
+        return;
+      }
+      try {
+        const view = mountRoute({
+          slug: body.slug,
+          upstreamUrl: body.upstreamUrl,
+          headers: body.headers,
+          mode: body.mode,
+          dlp: body.dlp,
+          taint: body.taint,
+          allowTools: body.allowTools,
+          denyTools: body.denyTools,
+          lockfilePath: body.lockfilePath,
+          serverKey: body.serverKey,
+          client: body.client,
+        });
+        if (body.persist) {
+          upsertRoute(
+            {
+              slug: view.slug,
+              upstreamUrl: body.upstreamUrl,
+              headers: body.headers,
+              mode: body.mode,
+              dlp: body.dlp,
+              taint: body.taint,
+              allowTools: body.allowTools,
+              denyTools: body.denyTools,
+              lockfilePath: body.lockfilePath,
+              serverKey: body.serverKey,
+              client: body.client,
+            },
+            opts.routesPath ?? defaultRoutesPath(),
+          );
+        }
+        sendJson(res, 201, { ok: true, route: view });
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+      }
+      return;
+    }
+
+    const delRouteMatch = pathname.match(/^\/api\/routes\/([^/]+)$/);
+    if (method === "DELETE" && delRouteMatch) {
+      const slug = decodeURIComponent(delRouteMatch[1]!);
+      const removed = unmountRoute(slug);
+      if (parsedUrl.searchParams.get("persist") === "true") {
+        removePersistedRoute(slug, opts.routesPath ?? defaultRoutesPath());
+      }
+      if (!removed) {
+        sendJson(res, 404, { error: `Route "${slug}" not mounted` });
+        return;
+      }
+      sendJson(res, 200, { ok: true, slug });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/events/export") {
+      const fmt = (parsedUrl.searchParams.get("format") ?? "json").toLowerCase();
+      const q = (parsedUrl.searchParams.get("q") ?? "").trim().toLowerCase();
+      const kindFilter = parsedUrl.searchParams.get("kind") ?? "";
+      const actionFilter = parsedUrl.searchParams.get("action") ?? "";
+      const sessionFilter = parsedUrl.searchParams.get("session") ?? "";
+
+      const filtered = events.filter((item) => {
+        if (kindFilter && item.event.kind !== kindFilter) return false;
+        if (actionFilter && item.event.action !== actionFilter) return false;
+        if (sessionFilter && item.sessionId !== sessionFilter && item.sessionName !== sessionFilter) return false;
+        if (q) {
+          const hay = `${item.sessionName} ${item.event.kind} ${item.event.summary} ${item.event.detail}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      if (fmt === "html") {
+        const html = renderEventsExportHtml(filtered, version, [q, kindFilter, actionFilter].filter(Boolean).join(" / "));
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Length": String(Buffer.byteLength(html, "utf8")),
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          Connection: "close",
+        });
+        res.end(html);
+        return;
+      }
+
+      sendJson(res, 200, {
+        tool: "canarywire",
+        version,
+        exportedAt: new Date().toISOString(),
+        count: filtered.length,
+        events: filtered,
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/hook/taint/observe") {
+      let body: HookTaintObserveRequest;
+      try {
+        body = (await readJsonBody(req)) as HookTaintObserveRequest;
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      if (!body || typeof body.sessionId !== "string" || !Array.isArray(body.texts)) {
+        sendJson(res, 400, { error: "Missing sessionId or texts[]" });
+        return;
+      }
+      const tracker = getOrCreateHookTracker(body.sessionId);
+      const obs = tracker.observeResponseTexts(
+        { toolName: body.toolName || "hook", sensitivePath: body.sensitivePath },
+        body.texts.filter((t): t is string => typeof t === "string"),
+      );
+      const summary = tracker.getSummary();
+      ingestTelemetry({
+        sessionId: body.sessionId,
+        sessionName: body.sessionName || `hook:${body.sessionId.slice(0, 12)}`,
+        transport: "hook",
+        mode: "block",
+        taint: summary,
+      });
+      sendJson(res, 200, { ok: true, addedCount: obs.addedCount, sourceLabel: obs.sourceLabel, summary });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/hook/taint/check") {
+      let body: HookTaintCheckRequest;
+      try {
+        body = (await readJsonBody(req)) as HookTaintCheckRequest;
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      if (!body || typeof body.sessionId !== "string") {
+        sendJson(res, 400, { error: "Missing sessionId" });
+        return;
+      }
+      const tracker = getOrCreateHookTracker(body.sessionId);
+      const matches = tracker.checkOutboundArguments(body.args);
+      const summary = tracker.getSummary();
+      sendJson(res, 200, { ok: true, matches, summary });
       return;
     }
 
@@ -662,50 +1279,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         return;
       }
 
-      const now = new Date().toISOString();
-      const existing = sessions.get(body.sessionId);
-      const sessionRec: DaemonSessionRecord = existing ?? {
-        sessionId: body.sessionId,
-        sessionName: body.sessionName || body.sessionId,
-        transport: body.transport === "http-proxy" ? "http-proxy" : "stdio",
-        mode: body.mode || "block",
-        firstSeenAt: now,
-        lastSeenAt: now,
-        eventCount: 0,
-        blockedCount: 0,
-        taint: { tainted: false, tokenCount: 0, sources: [] },
-      };
-
-      sessionRec.lastSeenAt = now;
-      if (body.sessionName) sessionRec.sessionName = body.sessionName;
-      if (body.mode) sessionRec.mode = body.mode;
-      if (body.taint) sessionRec.taint = body.taint;
-
-      if (body.event) {
-        sessionRec.eventCount++;
-        if (body.event.action === "blocked") sessionRec.blockedCount++;
-        const envelope: DaemonEventEnvelope = {
-          id: `ev-${eventSeq++}`,
-          sessionId: sessionRec.sessionId,
-          sessionName: sessionRec.sessionName,
-          transport: sessionRec.transport,
-          event: body.event,
-        };
-        events.push(envelope);
-        if (events.length > maxEvents) events.shift();
-        broadcast("event", envelope);
-
-        if (auditLogPath) {
-          try {
-            appendFileSync(auditLogPath, JSON.stringify(envelope) + "\n", "utf8");
-          } catch {
-            /* ignore log write errors */
-          }
-        }
-      }
-
-      sessions.set(sessionRec.sessionId, sessionRec);
-      broadcast("session-update", sessionRec);
+      ingestTelemetry(body);
       sendJson(res, 202, { ok: true });
       return;
     }
@@ -724,54 +1298,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         return;
       }
 
-      const timeoutMs =
-        typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs)
-          ? Math.max(500, Math.min(300_000, body.timeoutMs))
-          : 30_000;
-      const id = `apr-${approvalSeq++}-${randomBytes(4).toString("hex")}`;
-      const nowMs = Date.now();
-      const record: ApprovalRequestRecord = {
-        ...body,
-        id,
-        timeoutMs,
-        createdAt: new Date(nowMs).toISOString(),
-        expiresAt: new Date(nowMs + timeoutMs).toISOString(),
-        status: "pending",
-      };
-
-      const decision = await new Promise<ApprovalDecision>((resolveDecision) => {
-        const timer = setTimeout(() => {
-          resolveApproval(id, "deny", true);
-        }, timeoutMs);
-
-        pendingApprovals.set(id, {
-          record,
-          timer,
-          resolve: resolveDecision,
-        });
-
-        broadcast("approval-request", record);
-
-        if (!opts.quiet) {
-          try {
-            stderr.write(
-              `[canarywire daemon] [PROMPT ${id}] [${record.severity.toUpperCase()}] ${record.summary} — ${record.detail} (timeout ${Math.round(timeoutMs / 1000)}s)\n`,
-            );
-          } catch {
-            /* ignore */
-          }
-        }
-
-        // If the waiting wrap/proxy client disconnects early, fail closed and clean up
+      const result = await enqueueApproval(body, (cancel) => {
         req.once("close", () => {
-          if (!res.writableEnded && pendingApprovals.has(id)) {
-            resolveApproval(id, "deny", true);
-          }
+          if (!res.writableEnded) cancel();
         });
       });
 
       if (!res.writableEnded) {
-        sendJson(res, 200, { id, decision, status: record.status });
+        sendJson(res, 200, result);
       }
       return;
     }
@@ -817,6 +1351,24 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
   const addr = server.address() as AddressInfo;
   boundPort = addr.port;
   const url = `http://${formatHost(host)}:${boundPort}`;
+  daemonOrigin = url;
+
+  // Mount persisted routes (when not running in isolated registerState=false mode unless routesPath provided)
+  const shouldLoadFileRoutes = opts.routesPath !== undefined || opts.registerState !== false;
+  const fileRoutes = shouldLoadFileRoutes ? loadRoutesFile(opts.routesPath ?? defaultRoutesPath()) : [];
+  for (const r of fileRoutes) {
+    try {
+      mountRoute(r);
+    } catch {
+      /* ignore invalid persisted route */
+    }
+  }
+  for (const r of opts.routes ?? []) {
+    mountRoute(r);
+  }
+  for (const entry of mountedRoutes.values()) {
+    entry.handler.setLocalOrigin(daemonOrigin);
+  }
 
   if (opts.registerState !== false) {
     writeDaemonDescriptor(
@@ -839,11 +1391,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
     statePath,
     getState,
     resolveApproval: (id, decision) => resolveApproval(id, decision),
+    mountRoute,
+    unmountRoute,
     close: async () => {
       clearInterval(keepAliveInterval);
       for (const id of [...pendingApprovals.keys()]) {
         resolveApproval(id, "deny", true);
       }
+      for (const entry of mountedRoutes.values()) {
+        entry.handler.close();
+      }
+      mountedRoutes.clear();
+      hookTaintSessions.clear();
       for (const client of sseClients) {
         try {
           client.end();
@@ -866,10 +1425,16 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<number> {
   const daemon = await startDaemon(opts);
 
   if (!opts.quiet) {
+    const routes = daemon.getState().routes;
+    const routeLines =
+      routes.length > 0
+        ? routes.map((r) => `[canarywire daemon] Route /mcp/${r.slug} -> ${r.upstreamUrl} (${r.mode})\n`).join("")
+        : "";
     stderr.write(
       `[canarywire daemon] Live Shield Dashboard: ${daemon.url}/\n` +
         `[canarywire daemon] State file: ${daemon.statePath}\n` +
-        `[canarywire daemon] Ready for \`canarywire wrap --mode prompt\` and \`canarywire proxy --mode prompt\`.\n` +
+        routeLines +
+        `[canarywire daemon] Ready for \`canarywire wrap\`, \`canarywire proxy\`, and \`canarywire hook\`.\n` +
         `[canarywire daemon] Press Ctrl+C to stop.\n`,
     );
   }

@@ -1,9 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { TaintSummary } from "../core/taint";
+import type { TaintMatch, TaintSummary } from "../core/taint";
 import type { Severity } from "../core/types";
 import type { WrapAuditEvent, WrapMode } from "./stdio-firewall";
+
+export type DaemonTransport = "stdio" | "http-proxy" | "hook";
 
 /**
  * Shared local IPC contract and HTTP client between `canarywire wrap` /
@@ -26,7 +28,7 @@ export interface DaemonDescriptor {
 export interface ApprovalRequestInput {
   sessionId: string;
   sessionName: string;
-  transport: "stdio" | "http-proxy";
+  transport: DaemonTransport;
   kind: WrapAuditEvent["kind"];
   severity: Severity;
   toolName?: string;
@@ -47,10 +49,38 @@ export interface ApprovalRequestRecord extends ApprovalRequestInput {
 export interface DaemonTelemetryPayload {
   sessionId: string;
   sessionName: string;
-  transport: "stdio" | "http-proxy";
+  transport: DaemonTransport;
   mode: WrapMode;
   event?: WrapAuditEvent;
   taint?: TaintSummary;
+}
+
+export interface HookTaintObserveRequest {
+  sessionId: string;
+  sessionName: string;
+  toolName: string;
+  sensitivePath?: string;
+  texts: string[];
+}
+
+export interface HookTaintObserveResponse {
+  ok: boolean;
+  addedCount: number;
+  sourceLabel?: string;
+  summary?: TaintSummary;
+}
+
+export interface HookTaintCheckRequest {
+  sessionId: string;
+  sessionName: string;
+  toolName: string;
+  args: unknown;
+}
+
+export interface HookTaintCheckResponse {
+  ok: boolean;
+  matches: TaintMatch[];
+  summary?: TaintSummary;
 }
 
 export function defaultDaemonStatePath(): string {
@@ -164,6 +194,83 @@ export class DaemonClient {
       .then((res) => res.body?.cancel())
       .catch(() => {})
       .finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * Register hook-observed sensitive texts into daemon RAM taint tracker.
+   * Returns `{ ok: false, addedCount: 0 }` when daemon is unreachable so caller
+   * can transparently fall back to the local zero-plaintext HMAC blind store.
+   */
+  async observeHookTaint(req: HookTaintObserveRequest): Promise<HookTaintObserveResponse> {
+    const target = this.resolveTarget();
+    if (!target) return { ok: false, addedCount: 0 };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1200);
+    try {
+      const res = await fetch(`${target.url}/api/hook/taint/observe`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CanaryWire-Token": target.token,
+        },
+        body: JSON.stringify(req),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, addedCount: 0 };
+      }
+      const data = (await res.json()) as Partial<HookTaintObserveResponse>;
+      return {
+        ok: true,
+        addedCount: typeof data.addedCount === "number" ? data.addedCount : 0,
+        sourceLabel: data.sourceLabel,
+        summary: data.summary,
+      };
+    } catch {
+      return { ok: false, addedCount: 0 };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Check outbound hook arguments against daemon RAM taint tracker (including
+   * cross-call split-exfil accumulator). Returns `{ ok: false, matches: [] }`
+   * when daemon is unreachable.
+   */
+  async checkHookTaint(req: HookTaintCheckRequest): Promise<HookTaintCheckResponse> {
+    const target = this.resolveTarget();
+    if (!target) return { ok: false, matches: [] };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1200);
+    try {
+      const res = await fetch(`${target.url}/api/hook/taint/check`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CanaryWire-Token": target.token,
+        },
+        body: JSON.stringify(req),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, matches: [] };
+      }
+      const data = (await res.json()) as Partial<HookTaintCheckResponse>;
+      return {
+        ok: true,
+        matches: Array.isArray(data.matches) ? data.matches : [],
+        summary: data.summary,
+      };
+    } catch {
+      return { ok: false, matches: [] };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

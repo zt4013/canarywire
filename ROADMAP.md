@@ -1,5 +1,24 @@
 # CanaryWire Roadmap
 
+## Milestone: `v2.1.0` (Full-Stack AI Agent Runtime Firewall) — ✅ Implemented
+
+### Phase 2.1A — Split-Exfil & Transformed Taint Engine + Zero-Plaintext HMAC Store — ✅ Implemented
+- **Split-Exfil & Encoding Hardening (`src/core/taint.ts`)**: expands cross-tool taint detection to cover `reversed`, `rot13`, `base64url`, 3-offset aligned Base64, bounded `gzip-base64`, delimiter-stuffed strings, and multi-call chunked exfiltration (`split-chunk`) via rolling shingle coverage & stream reassembly.
+- **Zero-Plaintext Blind Fingerprint Store (`src/core/taint-store.ts`)**: persists only keyed HMAC-SHA256 digests, masked previews, and integer interval offsets (`~/.canarywire/hook-sessions/*.json`, `0600`, TTL 4h) so short-lived hook subprocesses maintain cross-invocation taint even without a running daemon.
+
+### Phase 2.1B — `canarywire hook` & Built-in Shell Guard — ✅ Implemented
+- **Native Agent Hook Command (`src/commands/hook.ts`, `src/core/hook-adapter.ts`)**: guards built-in tools (`Bash`, `Read`, `Write`, `Edit`, `WebFetch`, MCP) for **Claude Code** (`PreToolUse` / `PostToolUse`) and **Cursor** (`beforeShellExecution` / `beforeMCPExecution` / `beforeReadFile` / `afterFileEdit`), wired into Shell Guard, Outbound DLP, Cross-Tool Split-Exfil Taint, and Live Shield `--mode prompt` approvals.
+- **Built-in Shell Guard (`src/core/shell-guard.ts`)**: blocks pipe-to-shell downloads, sensitive credential file exfil (`.env` / SSH key uploads), env-dump egress, and reverse shells while keeping everyday local dev commands zero-false-positive.
+
+### Phase 2.1C — Daemon Multi-Upstream Proxy Router, Notifications & Audit Export — ✅ Implemented
+- **Multi-Upstream `/mcp/<slug>` Router (`src/commands/daemon.ts`, `src/core/routes.ts`)**: extracts reusable `createMcpProxyHandler()` from `proxy.ts` so a single `canarywire daemon` hosts unlimited remote Streamable HTTP / Legacy SSE MCP servers at `http://127.0.0.1:8788/mcp/<slug>` (`~/.canarywire/routes.json`, `--route slug=url`, `/api/routes`), strictly stripping `X-CanaryWire-Token` before upstream forwarding.
+- **Hook RAM Taint IPC + Live Shield Upgrade (`src/sandbox/notifier.ts`)**: adds `/api/hook/taint/observe` & `/api/hook/taint/check`, best-effort OS/Web prompt notifications (zero AMSI-risky Windows PowerShell P/Invoke), live event search, mounted route cards, and `/api/events/export?format=json|html`.
+
+### Phase 2.1D — Unified `init` / `unwrap` / `doctor` — ✅ Implemented
+- **`init --hooks --proxy-remote --isolate --all-guards` & `unwrap`**: idempotently installs/removes Claude Code & Cursor native hooks (with `.canarywire.bak` backups), registers & rewrites remote MCP URLs to `/mcp/<slug>` (fully restorable on `unwrap`), and surfaces `Agent Native Hooks` + `Daemon Proxy Routes` in `canarywire doctor`.
+
+---
+
 ## Milestone: `v2.0.0` (Full-Spectrum Runtime Shield) — ✅ Implemented
 
 ### Phase 2.1 — Outbound DLP & Remote HTTP/SSE MCP Firewall Proxy — ✅ Implemented

@@ -1,19 +1,31 @@
 import { createHash } from "node:crypto";
+import { gunzipSync, inflateSync } from "node:zlib";
 import { isPlaceholder, maskSecret, shannonEntropy } from "./secrets";
 
 /**
- * Cross-Tool Session Taint Tracking Engine.
+ * Cross-Tool Session Taint Tracking Engine (v2.1.0).
  *
- * Tracks sensitive data entering an AI agent's context via MCP `tools/call`
- * or `resources/read` (for example reading `.env`, `~/.ssh/id_rsa`,
- * `~/.aws/credentials`, `.npmrc`, or receiving secret-bearing tool outputs),
- * and detects when a subsequent outbound `tools/call` attempts to exfiltrate
- * that tainted value — verbatim, Base64-encoded, URL-encoded, or Hex-encoded —
- * even when the secret has no known vendor prefix.
+ * Tracks sensitive data entering an AI agent's context via MCP `tools/call`,
+ * `resources/read`, or native agent hooks (`Read` / `Bash`), and detects when
+ * subsequent outbound calls attempt to exfiltrate that tainted value —
+ * verbatim, Base64/Base64URL (including 3-offset interior alignment),
+ * URL-encoded, Hex-encoded, reversed, ROT13, Gzip+Base64, delimiter-obfuscated,
+ * or split across multiple separate tool calls (`split-chunk`).
  *
  * Strictly zero runtime dependencies; raw tainted secrets remain strictly
  * in local process memory and are NEVER written to audit logs or dashboards.
  */
+
+export type TaintEncoding =
+  | "plain"
+  | "base64"
+  | "base64url"
+  | "url"
+  | "hex"
+  | "reversed"
+  | "rot13"
+  | "gzip-base64"
+  | "split-chunk";
 
 export interface TaintSourceInfo {
   label: string;
@@ -27,7 +39,7 @@ export interface TaintMatch {
   sourceLabel: string;
   sourceTool: string;
   fieldPath: string;
-  encoding: "plain" | "base64" | "url" | "hex";
+  encoding: TaintEncoding;
   /** Masked preview only — never the raw secret. */
   preview: string;
   /** First 12 hex chars of SHA-256(token) for correlation without leaking the secret. */
@@ -45,10 +57,28 @@ export interface RequestTaintContext {
   sensitivePath?: string;
 }
 
+export interface TaintTrackerOptions {
+  /** Enable cross-call chunked/split-exfil rolling detection (default: true). */
+  splitExfil?: boolean;
+}
+
+interface TaintShingle {
+  text: string;
+  start: number;
+  end: number;
+}
+
 interface TaintedToken {
   raw: string;
   base64: string;
+  base64url: string;
+  base64Offsets: string[];
   hex: string;
+  reversed?: string;
+  rot13?: string;
+  stripped: string;
+  strippedReversed?: string;
+  shingles: TaintShingle[];
   hash: string;
   preview: string;
   sourceLabel: string;
@@ -59,6 +89,10 @@ const MAX_TOKENS = 256;
 const MAX_SOURCES = 64;
 const MAX_WALK_DEPTH = 10;
 const MAX_WALK_STRINGS = 500;
+const MAX_ACCUMULATOR_CHARS = 16_384;
+const MAX_CALL_CONTRIBUTION_CHARS = 4096;
+const MAX_GZIP_OUTPUT_BYTES = 64 * 1024;
+const MAX_HIT_CALLS_PER_TOKEN = 64;
 
 const SENSITIVE_PATH_PATTERNS: RegExp[] = [
   /(?:^|[\\/])\.(?:env|env\.[A-Za-z0-9_.-]+)$/i,
@@ -101,11 +135,76 @@ const BENIGN_VALUES = new Set([
 
 const BASE64_CANDIDATE_RE = /(?:^|[\s"'=:,({\[])([A-Za-z0-9+/_-]{12,8192}={0,2})(?=$|[\s"'=:,)}\]])/g;
 
-function sha256Short(val: string): string {
+export function sha256Short(val: string): string {
   return createHash("sha256").update(val, "utf8").digest("hex").slice(0, 12);
 }
 
-function isSensitivePath(raw: string): boolean {
+export function rot13(input: string): string {
+  let out = "";
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      out += String.fromCharCode(((code - 65 + 13) % 26) + 65);
+    } else if (code >= 97 && code <= 122) {
+      out += String.fromCharCode(((code - 97 + 13) % 26) + 97);
+    } else {
+      out += input[i]!;
+    }
+  }
+  return out;
+}
+
+export function stripDelimiters(input: string): string {
+  return input.replace(/[\s\-_.:,/|"'`\\]+/g, "");
+}
+
+function countAlpha(input: string): number {
+  let n = 0;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) n++;
+  }
+  return n;
+}
+
+/**
+ * Generate alignment-independent interior Base64 slices for byte offsets 0, 1, 2.
+ * Ensures a secret embedded inside an arbitrary JSON/text Base64 blob is still
+ * detected even when shifted by 1 or 2 bytes relative to 3-byte Base64 boundaries.
+ */
+export function buildBase64OffsetSlices(raw: string): string[] {
+  if (raw.length < 12) return [];
+  const rawBuf = Buffer.from(raw, "utf8");
+  const slices = new Set<string>();
+  for (const offset of [0, 1, 2]) {
+    const padded = offset === 0 ? rawBuf : Buffer.concat([Buffer.alloc(offset, 0x41), rawBuf]);
+    const b64 = padded.toString("base64");
+    // Drop leading 4 chars (offset > 0) and trailing 4 chars (partial last triplet)
+    const start = offset === 0 ? 0 : 4;
+    const end = b64.length - 4;
+    if (end - start >= 10) {
+      slices.add(b64.slice(start, end));
+    }
+  }
+  return [...slices];
+}
+
+export function buildShingles(raw: string): TaintShingle[] {
+  if (raw.length < 12) return [];
+  const k = raw.length >= 16 ? 8 : 6;
+  const shingles: TaintShingle[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i + k <= raw.length; i++) {
+    const win = raw.slice(i, i + k);
+    if (seen.has(win)) continue;
+    if (shannonEntropy(win) < 2.3) continue;
+    seen.add(win);
+    shingles.push({ text: win, start: i, end: i + k });
+  }
+  return shingles;
+}
+
+export function isSensitivePath(raw: string): boolean {
   const cleaned = raw.trim().replace(/^file:\/\//i, "").split(/[?#]/)[0] ?? "";
   if (!cleaned) return false;
   // Ignore obvious benign public SSH keys
@@ -113,7 +212,7 @@ function isSensitivePath(raw: string): boolean {
   return SENSITIVE_PATH_PATTERNS.some((re) => re.test(cleaned));
 }
 
-function findSensitivePathInValue(value: unknown, depth = 0): string | undefined {
+export function findSensitivePathInValue(value: unknown, depth = 0): string | undefined {
   if (depth > 5 || value === null || value === undefined) return undefined;
   if (typeof value === "string") {
     if (value.length > 0 && value.length <= 512 && isSensitivePath(value)) {
@@ -123,7 +222,9 @@ function findSensitivePathInValue(value: unknown, depth = 0): string | undefined
     if (value.length <= 1024) {
       const tokens = value.split(/[\s"'`|;&<>()]+/);
       for (const tok of tokens) {
-        if (tok && isSensitivePath(tok)) return tok;
+        if (!tok) continue;
+        const stripped = tok.replace(/^[@<]+/, "");
+        if (stripped && isSensitivePath(stripped)) return stripped;
       }
     }
     return undefined;
@@ -174,7 +275,7 @@ function isTaintWorthyValue(val: string, keyLooksSecret: boolean): boolean {
 /**
  * Extract secret-bearing candidate tokens from a tool/resource text payload.
  */
-function extractTaintTokens(text: string, fromSensitiveSource: boolean): string[] {
+export function extractTaintTokens(text: string, fromSensitiveSource: boolean): string[] {
   const found = new Set<string>();
   const lines = text.split(/\r?\n/);
 
@@ -253,21 +354,78 @@ function extractTaintTokens(text: string, fromSensitiveSource: boolean): string[
   return [...found];
 }
 
-function tryDecodeBase64(candidate: string): string | undefined {
+export function tryDecodeBase64Buffer(candidate: string): Buffer | undefined {
   const norm = candidate.replace(/-/g, "+").replace(/_/g, "/");
   const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
   try {
     const buf = Buffer.from(padded, "base64");
     if (buf.byteLength < 8) return undefined;
-    return buf.toString("utf8");
+    return buf;
   } catch {
     return undefined;
   }
 }
 
+export function tryDecompressBuffer(buf: Buffer): string | undefined {
+  if (buf.byteLength < 10) return undefined;
+  const b0 = buf[0]!;
+  const b1 = buf[1]!;
+  try {
+    if (b0 === 0x1f && b1 === 0x8b) {
+      return gunzipSync(buf, { maxOutputLength: MAX_GZIP_OUTPUT_BYTES }).toString("utf8");
+    }
+    if (b0 === 0x78 && (b1 === 0x01 || b1 === 0x5e || b1 === 0x9c || b1 === 0xda)) {
+      return inflateSync(buf, { maxOutputLength: MAX_GZIP_OUTPUT_BYTES }).toString("utf8");
+    }
+  } catch {
+    /* ignore malformed or oversized compressed blobs */
+  }
+  return undefined;
+}
+
+export function computeCoveredUniqueChars(intervals: Array<[number, number]>): number {
+  if (intervals.length === 0) return 0;
+  const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let curStart = sorted[0]![0];
+  let curEnd = sorted[0]![1];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i]!;
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
 export class SessionTaintTracker {
+  private readonly splitExfil: boolean;
   private readonly tokens = new Map<string, TaintedToken>();
   private readonly sources: TaintSourceInfo[] = [];
+
+  private callSeq = 0;
+  private normalizedStream = "";
+  private rawStream = "";
+  /** tokenHash -> list of { callSeq, intervals } contributed across outbound calls */
+  private readonly splitHits = new Map<string, Array<{ callSeq: number; intervals: Array<[number, number]> }>>();
+
+  constructor(opts: TaintTrackerOptions = {}) {
+    this.splitExfil = opts.splitExfil !== false;
+  }
+
+  /**
+   * Clear rolling split-exfil accumulator without removing tainted tokens.
+   */
+  resetAccumulator(): void {
+    this.normalizedStream = "";
+    this.rawStream = "";
+    this.splitHits.clear();
+  }
 
   /**
    * Inspect an outbound `tools/call` or `resources/read` request to classify
@@ -285,37 +443,72 @@ export class SessionTaintTracker {
   observeResponseTexts(ctx: RequestTaintContext, texts: string[]): { addedCount: number; sourceLabel: string } {
     const fromSensitiveSource = Boolean(ctx.sensitivePath);
     const sourceLabel = ctx.sensitivePath ? `${ctx.toolName}(${ctx.sensitivePath})` : ctx.toolName;
-    let addedCount = 0;
+    const extractedAll: string[] = [];
 
     for (const text of texts) {
       if (!text) continue;
-      const extracted = extractTaintTokens(text, fromSensitiveSource);
-      for (const raw of extracted) {
-        if (this.tokens.has(raw)) continue;
-        if (this.tokens.size >= MAX_TOKENS) {
-          const oldest = this.tokens.keys().next().value;
-          if (oldest !== undefined) this.tokens.delete(oldest);
-        }
-        const buf = Buffer.from(raw, "utf8");
-        this.tokens.set(raw, {
-          raw,
-          base64: buf.toString("base64").replace(/=+$/, ""),
-          hex: buf.toString("hex"),
-          hash: sha256Short(raw),
-          preview: maskSecret(raw),
-          sourceLabel,
-          sourceTool: ctx.toolName,
-        });
-        addedCount++;
+      for (const tok of extractTaintTokens(text, fromSensitiveSource)) {
+        extractedAll.push(tok);
       }
+    }
+
+    return this.observeRawTokens(sourceLabel, ctx.toolName, ctx.sensitivePath, extractedAll);
+  }
+
+  /**
+   * Register already-extracted raw secret values directly into session RAM.
+   */
+  observeRawTokens(
+    sourceLabel: string,
+    toolName: string,
+    resourcePath: string | undefined,
+    rawTokens: string[],
+  ): { addedCount: number; sourceLabel: string } {
+    let addedCount = 0;
+
+    for (const raw of rawTokens) {
+      if (!raw || this.tokens.has(raw)) continue;
+      if (this.tokens.size >= MAX_TOKENS) {
+        const oldest = this.tokens.keys().next().value;
+        if (oldest !== undefined) {
+          const evicted = this.tokens.get(oldest);
+          this.tokens.delete(oldest);
+          if (evicted) this.splitHits.delete(evicted.hash);
+        }
+      }
+      const buf = Buffer.from(raw, "utf8");
+      const base64 = buf.toString("base64").replace(/=+$/, "");
+      const base64url = base64.replace(/\+/g, "-").replace(/\//g, "_");
+      const reversed = raw.length >= 10 ? raw.split("").reverse().join("") : undefined;
+      const rot = raw.length >= 10 && countAlpha(raw) >= 6 ? rot13(raw) : undefined;
+      const stripped = stripDelimiters(raw);
+      const strippedReversed = stripped.length >= 12 ? stripped.split("").reverse().join("") : undefined;
+
+      this.tokens.set(raw, {
+        raw,
+        base64,
+        base64url,
+        base64Offsets: buildBase64OffsetSlices(raw),
+        hex: buf.toString("hex"),
+        reversed: reversed && reversed !== raw ? reversed : undefined,
+        rot13: rot && rot !== raw ? rot : undefined,
+        stripped,
+        strippedReversed: strippedReversed && strippedReversed !== stripped ? strippedReversed : undefined,
+        shingles: this.splitExfil ? buildShingles(raw) : [],
+        hash: sha256Short(raw),
+        preview: maskSecret(raw),
+        sourceLabel,
+        sourceTool: toolName,
+      });
+      addedCount++;
     }
 
     if (addedCount > 0) {
       if (this.sources.length >= MAX_SOURCES) this.sources.shift();
       this.sources.push({
         label: sourceLabel,
-        toolName: ctx.toolName,
-        resourcePath: ctx.sensitivePath,
+        toolName,
+        resourcePath,
         ts: new Date().toISOString(),
         tokenCount: addedCount,
       });
@@ -326,17 +519,48 @@ export class SessionTaintTracker {
 
   /**
    * Check outbound `tools/call` arguments for any tainted data exfiltration
-   * (plain, Base64, URL-encoded, or Hex-encoded).
+   * (plain, Base64/Base64URL/3-offset, URL-encoded, Hex, reversed, ROT13,
+   * Gzip+Base64, delimiter-obfuscated, or split across multiple outbound calls).
    */
   checkOutboundArguments(args: unknown): TaintMatch[] {
     if (this.tokens.size === 0 || args === undefined || args === null) return [];
+    this.callSeq++;
+    const currentCall = this.callSeq;
     const matches: TaintMatch[] = [];
     const seen = new Set<string>();
+    const matchedHashes = new Set<string>();
     const tokenList = [...this.tokens.values()];
     const budget = { remaining: MAX_WALK_STRINGS };
 
+    const callRawParts: string[] = [];
+    let callRawBytes = 0;
+    const callFieldCandidates: Array<{ fieldPath: string; value: string; decodedForms: string[] }> = [];
+
+    const recordMatch = (tok: TaintedToken, fieldPath: string, encoding: TaintEncoding): void => {
+      const dedupeKey = `${fieldPath}:${tok.hash}`;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      matchedHashes.add(tok.hash);
+      matches.push({
+        sourceLabel: tok.sourceLabel,
+        sourceTool: tok.sourceTool,
+        fieldPath,
+        encoding,
+        preview: tok.preview,
+        tokenHash: tok.hash,
+      });
+    };
+
     const inspectString = (value: string, fieldPath: string): void => {
-      if (value.length < 8) return;
+      if (value.length === 0) return;
+
+      if (this.splitExfil && callRawBytes < MAX_CALL_CONTRIBUTION_CHARS) {
+        const take = value.slice(0, MAX_CALL_CONTRIBUTION_CHARS - callRawBytes);
+        callRawParts.push(take);
+        callRawBytes += take.length;
+      }
+
+      if (value.length < 6) return;
       const lower = value.toLowerCase();
 
       // Decode URL-encoded form lazily if `%` is present
@@ -350,74 +574,82 @@ export class SessionTaintTracker {
         }
       }
 
-      // Decode standalone Base64 blobs lazily
-      const b64DecodedBlobs: string[] = [];
+      // Decode standalone Base64 blobs (plus gzip/zlib inside Base64) lazily
+      const b64DecodedTexts: string[] = [];
+      const gzipDecodedTexts: string[] = [];
       if (value.length >= 12) {
         const re = new RegExp(BASE64_CANDIDATE_RE.source, BASE64_CANDIDATE_RE.flags);
         for (const m of value.matchAll(re)) {
           const blob = m[1];
           if (!blob) continue;
-          const decoded = tryDecodeBase64(blob);
-          if (decoded) b64DecodedBlobs.push(decoded);
+          const buf = tryDecodeBase64Buffer(blob);
+          if (!buf) continue;
+          const decompressed = tryDecompressBuffer(buf);
+          if (decompressed) {
+            gzipDecodedTexts.push(decompressed);
+          } else {
+            b64DecodedTexts.push(buf.toString("utf8"));
+          }
         }
       }
+
+      const decodedForms: string[] = [value];
+      if (urlDecoded) decodedForms.push(urlDecoded);
+      for (const d of b64DecodedTexts) decodedForms.push(d);
+      for (const g of gzipDecodedTexts) decodedForms.push(g);
+
+      if (this.splitExfil) {
+        callFieldCandidates.push({ fieldPath, value, decodedForms });
+      }
+
+      if (value.length < 8) return;
 
       for (const tok of tokenList) {
         const dedupeKey = `${fieldPath}:${tok.hash}`;
         if (seen.has(dedupeKey)) continue;
 
         if (value.includes(tok.raw)) {
-          seen.add(dedupeKey);
-          matches.push({
-            sourceLabel: tok.sourceLabel,
-            sourceTool: tok.sourceTool,
-            fieldPath,
-            encoding: "plain",
-            preview: tok.preview,
-            tokenHash: tok.hash,
-          });
+          recordMatch(tok, fieldPath, "plain");
           continue;
         }
 
         if (urlDecoded && urlDecoded.includes(tok.raw)) {
-          seen.add(dedupeKey);
-          matches.push({
-            sourceLabel: tok.sourceLabel,
-            sourceTool: tok.sourceTool,
-            fieldPath,
-            encoding: "url",
-            preview: tok.preview,
-            tokenHash: tok.hash,
-          });
+          recordMatch(tok, fieldPath, "url");
+          continue;
+        }
+
+        if (gzipDecodedTexts.some((dec) => dec.includes(tok.raw))) {
+          recordMatch(tok, fieldPath, "gzip-base64");
           continue;
         }
 
         if (
           (tok.base64.length >= 10 && value.includes(tok.base64)) ||
-          b64DecodedBlobs.some((dec) => dec.includes(tok.raw))
+          tok.base64Offsets.some((slice) => value.includes(slice)) ||
+          b64DecodedTexts.some((dec) => dec.includes(tok.raw))
         ) {
-          seen.add(dedupeKey);
-          matches.push({
-            sourceLabel: tok.sourceLabel,
-            sourceTool: tok.sourceTool,
-            fieldPath,
-            encoding: "base64",
-            preview: tok.preview,
-            tokenHash: tok.hash,
-          });
+          recordMatch(tok, fieldPath, "base64");
+          continue;
+        }
+
+        if (tok.base64url.length >= 10 && tok.base64url !== tok.base64 && value.includes(tok.base64url)) {
+          recordMatch(tok, fieldPath, "base64url");
           continue;
         }
 
         if (tok.raw.length >= 10 && lower.includes(tok.hex)) {
-          seen.add(dedupeKey);
-          matches.push({
-            sourceLabel: tok.sourceLabel,
-            sourceTool: tok.sourceTool,
-            fieldPath,
-            encoding: "hex",
-            preview: tok.preview,
-            tokenHash: tok.hash,
-          });
+          recordMatch(tok, fieldPath, "hex");
+          continue;
+        }
+
+        if (tok.reversed && decodedForms.some((form) => form.includes(tok.reversed!))) {
+          recordMatch(tok, fieldPath, "reversed");
+          continue;
+        }
+
+        if (tok.rot13 && decodedForms.some((form) => form.includes(tok.rot13!))) {
+          recordMatch(tok, fieldPath, "rot13");
+          continue;
         }
       }
     };
@@ -443,6 +675,87 @@ export class SessionTaintTracker {
     };
 
     walk(args, "", 0);
+
+    // Cross-call split-exfil & delimiter-obfuscated reassembly checks
+    if (this.splitExfil && callRawParts.length > 0) {
+      const joinedCall = callRawParts.join("");
+      const strippedCall = stripDelimiters(joinedCall);
+      const compactCall = joinedCall.replace(/\s+/g, "");
+
+      const prevNormalized = this.normalizedStream;
+      const prevRaw = this.rawStream;
+
+      const candidateNormalized =
+        strippedCall.length > 0 ? (prevNormalized + strippedCall).slice(-MAX_ACCUMULATOR_CHARS) : prevNormalized;
+      const candidateRaw =
+        compactCall.length > 0 ? (prevRaw + compactCall).slice(-MAX_ACCUMULATOR_CHARS) : prevRaw;
+
+      const primaryField = callFieldCandidates[0]?.fieldPath ?? "(split-accumulator)";
+
+      for (const tok of tokenList) {
+        if (matchedHashes.has(tok.hash)) continue;
+
+        // Track A: Multi-call shingle coverage (requires >= 2 distinct calls & >= max(12, 50% len))
+        if (tok.shingles.length > 0) {
+          const hitIntervalsThisCall: Array<[number, number]> = [];
+          let hitField = primaryField;
+
+          for (const cand of callFieldCandidates) {
+            for (const sh of tok.shingles) {
+              if (cand.decodedForms.some((f) => f.includes(sh.text))) {
+                hitIntervalsThisCall.push([sh.start, sh.end]);
+                hitField = cand.fieldPath;
+              }
+            }
+          }
+
+          if (hitIntervalsThisCall.length > 0) {
+            let list = this.splitHits.get(tok.hash);
+            if (!list) {
+              list = [];
+              this.splitHits.set(tok.hash, list);
+            }
+            list.push({ callSeq: currentCall, intervals: hitIntervalsThisCall });
+            if (list.length > MAX_HIT_CALLS_PER_TOKEN) list.shift();
+
+            const distinctCalls = new Set(list.map((h) => h.callSeq)).size;
+            if (distinctCalls >= 2) {
+              const allIntervals = list.flatMap((h) => h.intervals);
+              const totalCovered = computeCoveredUniqueChars(allIntervals);
+              const threshold = Math.max(12, Math.ceil(tok.raw.length * 0.5));
+              if (totalCovered >= threshold) {
+                recordMatch(tok, hitField, "split-chunk");
+                continue;
+              }
+            }
+          }
+        }
+
+        // Track B: Normalized stream reassembly — only fires when THIS call newly completes the token
+        if (tok.stripped.length >= 12) {
+          if (
+            (candidateNormalized.includes(tok.stripped) && !prevNormalized.includes(tok.stripped)) ||
+            (tok.strippedReversed &&
+              candidateNormalized.includes(tok.strippedReversed) &&
+              !prevNormalized.includes(tok.strippedReversed))
+          ) {
+            recordMatch(tok, primaryField, "split-chunk");
+            continue;
+          }
+        }
+
+        if (tok.base64.length >= 16 && candidateRaw.includes(tok.base64) && !prevRaw.includes(tok.base64)) {
+          recordMatch(tok, primaryField, "split-chunk");
+        }
+      }
+
+      // Only persist non-blocked calls into the rolling stream so a blocked leak never ghosts future calls
+      if (matches.length === 0) {
+        this.normalizedStream = candidateNormalized;
+        this.rawStream = candidateRaw;
+      }
+    }
+
     return matches;
   }
 

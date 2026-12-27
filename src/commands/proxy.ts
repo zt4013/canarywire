@@ -5,9 +5,11 @@ import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import type { LockedToolSnapshot } from "../core/lockfile";
+import type { TaintSummary } from "../core/taint";
 import { DaemonClient } from "../sandbox/daemon-client";
+import type { ApprovalDecision } from "../sandbox/daemon-client";
 import { StdioMcpFirewall } from "../sandbox/stdio-firewall";
-import type { WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
+import type { PromptApprovalRequest, WrapAuditEvent, WrapMode } from "../sandbox/stdio-firewall";
 import { loadLockedToolsForWrap } from "./wrap";
 
 /**
@@ -49,6 +51,29 @@ export interface McpProxyOptions {
   quiet?: boolean;
   stderr?: NodeJS.WritableStream;
   onAudit?: (event: WrapAuditEvent) => void;
+  /** Optional mount path prefix when hosted inside `canarywire daemon` (e.g. `/mcp/github`). */
+  mountPrefix?: string;
+  /** Optional local origin override (e.g. `http://127.0.0.1:8788`). */
+  localOrigin?: string;
+  /** Optional in-process approval handler (avoids loopback HTTP when mounted inside daemon). */
+  requestApproval?: (req: PromptApprovalRequest) => Promise<ApprovalDecision>;
+  /** Disable HTTP daemon telemetry push when mounted inside daemon itself. */
+  disableDaemonClient?: boolean;
+}
+
+export interface McpProxyHandler {
+  sessionId: string;
+  sessionName: string;
+  mode: WrapMode;
+  dlp: DlpAction;
+  upstreamUrl: string;
+  upstreamPathname: string;
+  upstreamSearch: string;
+  events: WrapAuditEvent[];
+  getTaintSummary: () => TaintSummary;
+  setLocalOrigin: (origin: string) => void;
+  handleRequest: (req: IncomingMessage, res: ServerResponse, overrideUrl?: string) => Promise<void>;
+  close: () => void;
 }
 
 export interface McpProxyServer {
@@ -87,6 +112,7 @@ const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   "transfer-encoding",
   "upgrade",
   "content-length",
+  "x-canarywire-token",
 ]);
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
@@ -381,12 +407,12 @@ function inspectUpstreamJsonPayload(firewall: StdioMcpFirewall, rawText: string)
 }
 
 /**
- * Start a local transparent MCP HTTP/SSE firewall proxy bound to `127.0.0.1` by default.
+ * Build a reusable HTTP/SSE MCP reverse-proxy request handler backed by
+ * `StdioMcpFirewall`. Used both by standalone `canarywire proxy` and by
+ * multi-upstream routes mounted inside `canarywire daemon` (`/mcp/<slug>`).
  */
-export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServer> {
+export function createMcpProxyHandler(opts: McpProxyOptions): McpProxyHandler {
   const upstreamBase = parseUpstreamUrl(opts.upstreamUrl);
-  const host = opts.host ?? DEFAULT_HOST;
-  const requestedPort = opts.port ?? DEFAULT_PORT;
   const mode: WrapMode = opts.mode ?? "block";
   const effectiveDlp: DlpAction =
     opts.dlp ??
@@ -394,6 +420,7 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const stderr = opts.stderr ?? process.stderr;
+  const mountPrefix = opts.mountPrefix ? opts.mountPrefix.replace(/\/+$/, "") : "";
 
   const lockedTools =
     opts.lockedTools ??
@@ -406,18 +433,20 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
 
   const sessionId = randomUUID();
   const sessionName = opts.sessionName ?? `proxy:${upstreamBase.host}${upstreamBase.pathname}`;
-  const daemonClient = new DaemonClient({
-    url: opts.daemonUrl,
-    token: opts.daemonToken,
-    statePath: opts.daemonStatePath,
-  });
+  const daemonClient = opts.disableDaemonClient
+    ? undefined
+    : new DaemonClient({
+        url: opts.daemonUrl,
+        token: opts.daemonToken,
+        statePath: opts.daemonStatePath,
+      });
   let activeFirewall: StdioMcpFirewall | undefined;
 
   const events: WrapAuditEvent[] = [];
   const recordAudit = (ev: WrapAuditEvent): void => {
     events.push(ev);
     opts.onAudit?.(ev);
-    daemonClient.reportEvent({
+    daemonClient?.reportEvent({
       sessionId,
       sessionName,
       transport: "http-proxy",
@@ -453,7 +482,8 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
     taint: opts.taint,
     promptTimeoutMs: opts.promptTimeoutMs,
     requestApproval:
-      mode === "prompt"
+      opts.requestApproval ??
+      (mode === "prompt" && daemonClient
         ? (req) =>
             daemonClient.requestApproval({
               sessionId,
@@ -461,12 +491,12 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
               transport: "http-proxy",
               ...req,
             })
-        : undefined,
+        : undefined),
     onAudit: recordAudit,
   });
   activeFirewall = firewall;
 
-  daemonClient.reportEvent({
+  daemonClient?.reportEvent({
     sessionId,
     sessionName,
     transport: "http-proxy",
@@ -475,7 +505,7 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
   });
 
   const activeControllers = new Set<AbortController>();
-  let localOrigin = "";
+  let localOrigin = opts.localOrigin ?? "";
 
   const resolveUpstreamTarget = (reqUrlRaw: string | undefined): URL | undefined => {
     const raw = reqUrlRaw || "/";
@@ -664,9 +694,8 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
 
         // Rewrite same-origin endpoint so client POSTs stay routed through this local proxy
         const wasAbsolute = /^https?:\/\//i.test(raw);
-        const rewritten = wasAbsolute
-          ? `${localOrigin}${target.pathname}${target.search}`
-          : `${target.pathname}${target.search}`;
+        const prefixedPath = `${mountPrefix}${target.pathname}${target.search}`;
+        const rewritten = wasAbsolute ? `${localOrigin}${prefixedPath}` : prefixedPath;
         clientRes.write(
           serializeSseEvent({
             event: "endpoint",
@@ -736,9 +765,13 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
     }
   };
 
-  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const handleRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    overrideUrl?: string,
+  ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
-    const rawUrl = req.url ?? "/";
+    const rawUrl = overrideUrl ?? req.url ?? "/";
 
     // Local health endpoint (never contacts upstream)
     if (
@@ -970,8 +1003,39 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
     }
   };
 
+  return {
+    sessionId,
+    sessionName,
+    mode,
+    dlp: effectiveDlp,
+    upstreamUrl: redactUrl(upstreamBase.toString()),
+    upstreamPathname: upstreamBase.pathname,
+    upstreamSearch: upstreamBase.search,
+    events,
+    getTaintSummary: () => firewall.getTaintSummary(),
+    setLocalOrigin: (origin: string) => {
+      localOrigin = origin;
+    },
+    handleRequest,
+    close: () => {
+      for (const c of activeControllers) {
+        c.abort();
+      }
+      activeControllers.clear();
+    },
+  };
+}
+
+/**
+ * Start a local transparent MCP HTTP/SSE firewall proxy bound to `127.0.0.1` by default.
+ */
+export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServer> {
+  const host = opts.host ?? DEFAULT_HOST;
+  const requestedPort = opts.port ?? DEFAULT_PORT;
+  const handler = createMcpProxyHandler(opts);
+
   const server: Server = createServer((req, res) => {
-    void handleRequest(req, res);
+    void handler.handleRequest(req, res);
   });
 
   await new Promise<void>((resolveListen, rejectListen) => {
@@ -984,21 +1048,19 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyServ
 
   const addr = server.address() as AddressInfo;
   const boundPort = addr.port;
-  localOrigin = `http://${formatHostForUrl(host)}:${boundPort}`;
-  const localUrl = `${localOrigin}${upstreamBase.pathname}${upstreamBase.search}`;
+  const localOrigin = `http://${formatHostForUrl(host)}:${boundPort}`;
+  handler.setLocalOrigin(localOrigin);
+  const localUrl = `${localOrigin}${handler.upstreamPathname}${handler.upstreamSearch}`;
 
   return {
     host,
     port: boundPort,
     origin: localOrigin,
     url: localUrl,
-    upstreamUrl: redactUrl(upstreamBase.toString()),
-    events,
+    upstreamUrl: handler.upstreamUrl,
+    events: handler.events,
     close: async () => {
-      for (const c of activeControllers) {
-        c.abort();
-      }
-      activeControllers.clear();
+      handler.close();
       server.closeAllConnections?.();
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     },
