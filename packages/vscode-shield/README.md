@@ -65,6 +65,15 @@ Or open the Extensions pane (`Ctrl+Shift+X` / `Cmd+Shift+X`) -> **`...` menu** -
 | `canarywire.promptNotifications` | `true` | Show native IDE `Allow Once` / `Allow Tool (Session)` / `Deny` popups on `--mode prompt`. |
 | `canarywire.blockNotifications` | `true` | Show IDE warning toast when CanaryWire blocks a `critical` or `high` threat. |
 
+## Publishing to Open VSX & VS Code Marketplace
+
+Automated publishing runs via [`.github/workflows/publish-vscode.yml`](../../.github/workflows/publish-vscode.yml) on every `v*` tag or manual `workflow_dispatch`:
+
+1. **Open VSX Registry** (powers Cursor, Windsurf, Antigravity & VSCodium):
+   - Sign in at https://open-vsx.org with GitHub, claim namespace `zt4013`, create an Access Token, and add it as GitHub Secret **`OPEN_VSX_TOKEN`**.
+2. **VS Code Marketplace**:
+   - Create publisher `zt4013` at https://marketplace.visualstudio.com/manage, generate an Azure DevOps PAT with **`Marketplace (Manage)`** scope, and add it as GitHub Secret **`VSCE_PAT`**.
+
 ## License
 
 MIT — [github.com/zt4013/canarywire](https://github.com/zt4013/canarywire)

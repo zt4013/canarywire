@@ -1,0 +1,82 @@
+name: Publish IDE Extension (Open VSX + VS Code Marketplace)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (defaults to current ref)"
+        required: false
+        type: string
+      dry_run:
+        description: "Build and verify VSIX only without publishing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-vsix:
+    name: Build & Publish VSIX
+    runs-on: ubuntu-latest
+    env:
+      OPEN_VSX_TOKEN: ${{ secrets.OPEN_VSX_TOKEN }}
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & build VSIX
+        run: |
+          npm run typecheck
+          npm run build:vscode
+
+      - name: Locate packaged VSIX
+        id: vsix
+        shell: bash
+        run: |
+          VSIX_PATH=$(ls -1 packages/vscode-shield/canarywire-vscode-shield-*.vsix | head -n 1)
+          echo "path=$VSIX_PATH" >> "$GITHUB_OUTPUT"
+          ls -lh "$VSIX_PATH"
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: canarywire-vscode-shield-vsix
+          path: ${{ steps.vsix.outputs.path }}
+          if-no-files-found: error
+
+      - name: Publish to Open VSX Registry (Cursor / Windsurf / Antigravity / VSCodium)
+        if: env.DRY_RUN != 'true' && env.OPEN_VSX_TOKEN != ''
+        shell: bash
+        run: npx --yes ovsx publish "${{ steps.vsix.outputs.path }}" -p "$OPEN_VSX_TOKEN"
+
+      - name: Notice when OPEN_VSX_TOKEN is not configured
+        if: env.DRY_RUN != 'true' && env.OPEN_VSX_TOKEN == ''
+        run: echo "::notice::Skipping Open VSX publish — add OPEN_VSX_TOKEN in repository Secrets to enable."
+
+      - name: Publish to VS Code Marketplace
+        if: env.DRY_RUN != 'true' && env.VSCE_PAT != ''
+        shell: bash
+        run: npx --yes @vscode/vsce publish --packagePath "${{ steps.vsix.outputs.path }}" -p "$VSCE_PAT"
+
+      - name: Notice when VSCE_PAT is not configured
+        if: env.DRY_RUN != 'true' && env.VSCE_PAT == ''
+        run: echo "::notice::Skipping VS Code Marketplace publish — add VSCE_PAT in repository Secrets to enable."

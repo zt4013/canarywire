@@ -405,7 +405,7 @@ describe("CanaryWire VS Code / Cursor / Windsurf / Antigravity Live Shield Exten
     ide.disposeAll();
   });
 
-  it("packages a valid zero-dependency <25 KB .vsix archive via scripts/build-vscode.mjs", () => {
+  it("packages a valid zero-dependency <64 KB .vsix archive with icon & metadata via scripts/build-vscode.mjs", () => {
     execFileSync(process.execPath, [resolve("scripts/build-vscode.mjs")], {
       cwd: resolve("."),
       stdio: "pipe",
@@ -418,7 +418,7 @@ describe("CanaryWire VS Code / Cursor / Windsurf / Antigravity Live Shield Exten
 
     const vsixBytes = statSync(vsixPath).size;
     expect(vsixBytes).toBeGreaterThan(2048);
-    expect(vsixBytes).toBeLessThan(25 * 1024);
+    expect(vsixBytes).toBeLessThan(64 * 1024);
 
     const zipBuf = readFileSync(vsixPath);
     expect(zipBuf.subarray(0, 4).toString("binary")).toBe("PK\x03\x04");
@@ -431,15 +431,29 @@ describe("CanaryWire VS Code / Cursor / Windsurf / Antigravity Live Shield Exten
       "extension/package.json",
       "extension/README.md",
       "extension/LICENSE",
+      "extension/CHANGELOG.md",
+      "extension/icon.png",
       "extension/out/extension.js",
     ]);
+
+    const iconEntry = entries.find((e) => e.name === "extension/icon.png")!;
+    const rawIcon =
+      iconEntry.method === 8 ? inflateRawSync(iconEntry.compressed) : iconEntry.compressed;
+    expect(rawIcon.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 
     const pkgEntry = entries.find((e) => e.name === "extension/package.json")!;
     const rawPkgJson =
       pkgEntry.method === 8 ? inflateRawSync(pkgEntry.compressed) : pkgEntry.compressed;
     expect(rawPkgJson.length).toBe(pkgEntry.uncompressedSize);
-    const parsedPkg = JSON.parse(rawPkgJson.toString("utf8")) as { name: string; version: string };
+    const parsedPkg = JSON.parse(rawPkgJson.toString("utf8")) as {
+      name: string;
+      version: string;
+      icon: string;
+      publisher: string;
+    };
     expect(parsedPkg.name).toBe("canarywire-vscode-shield");
     expect(parsedPkg.version).toBe("2.2.0");
+    expect(parsedPkg.icon).toBe("icon.png");
+    expect(parsedPkg.publisher).toBe("zt4013");
   });
 });

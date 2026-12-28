@@ -72,6 +72,7 @@ const contentTypesXml = [
   '  <Default Extension="json" ContentType="application/json"/>',
   '  <Default Extension="js" ContentType="application/javascript"/>',
   '  <Default Extension="md" ContentType="text/markdown"/>',
+  '  <Default Extension="png" ContentType="image/png"/>',
   '  <Default Extension="vsixmanifest" ContentType="text/xml"/>',
   '  <Override PartName="/extension/LICENSE" ContentType="text/plain"/>',
   "</Types>",
@@ -81,6 +82,11 @@ const contentTypesXml = [
 const tags = Array.isArray(pkg.keywords) ? pkg.keywords.join(",") : "";
 const categories = Array.isArray(pkg.categories) ? pkg.categories.join(",") : "Other";
 const repoUrl = (pkg.repository && pkg.repository.url) || "https://github.com/zt4013/canarywire.git";
+
+const iconPath = join(extDir, "icon.png");
+const hasIcon = existsSync(iconPath);
+const changelogPath = join(root, "CHANGELOG.md");
+const hasChangelog = existsSync(changelogPath);
 
 const vsixManifestXml = [
   '<?xml version="1.0" encoding="utf-8"?>',
@@ -92,6 +98,7 @@ const vsixManifestXml = [
   `    <Tags>${escapeXml(tags)}</Tags>`,
   `    <Categories>${escapeXml(categories)}</Categories>`,
   "    <GalleryFlags>Public</GalleryFlags>",
+  ...(hasIcon ? ["    <Icon>extension/icon.png</Icon>"] : []),
   "    <Properties>",
   `      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${escapeXml(pkg.engines.vscode)}" />`,
   '      <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />',
@@ -100,6 +107,13 @@ const vsixManifestXml = [
   `      <Property Id="Microsoft.VisualStudio.Services.Links.Source" Value="${escapeXml(repoUrl)}" />`,
   `      <Property Id="Microsoft.VisualStudio.Services.Links.Getstarted" Value="${escapeXml(repoUrl)}" />`,
   `      <Property Id="Microsoft.VisualStudio.Services.Links.GitHub" Value="${escapeXml(repoUrl)}" />`,
+  `      <Property Id="Microsoft.VisualStudio.Services.Links.Support" Value="${escapeXml(pkg.bugs?.url || repoUrl)}" />`,
+  ...(pkg.galleryBanner?.color
+    ? [`      <Property Id="Microsoft.VisualStudio.Services.Branding.Color" Value="${escapeXml(pkg.galleryBanner.color)}" />`]
+    : []),
+  ...(pkg.galleryBanner?.theme
+    ? [`      <Property Id="Microsoft.VisualStudio.Services.Branding.Theme" Value="${escapeXml(pkg.galleryBanner.theme)}" />`]
+    : []),
   "    </Properties>",
   "    <License>extension/LICENSE</License>",
   "  </Metadata>",
@@ -111,6 +125,12 @@ const vsixManifestXml = [
   '    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />',
   '    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />',
   '    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true" />',
+  ...(hasChangelog
+    ? ['    <Asset Type="Microsoft.VisualStudio.Services.Content.Changelog" Path="extension/CHANGELOG.md" Addressable="true" />']
+    : []),
+  ...(hasIcon
+    ? ['    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png" Addressable="true" />']
+    : []),
   "  </Assets>",
   "</PackageManifest>",
   "",
@@ -209,14 +229,17 @@ function buildZipArchive(entries) {
 
 const vsixName = `${pkg.name}-${pkg.version}.vsix`;
 const vsixPath = join(extDir, vsixName);
-const archiveBuf = buildZipArchive([
+const archiveEntries = [
   { name: "[Content_Types].xml", data: contentTypesXml },
   { name: "extension.vsixmanifest", data: vsixManifestXml },
   { name: "extension/package.json", data: readFileSync(join(extDir, "package.json")) },
   { name: "extension/README.md", data: readFileSync(join(extDir, "README.md")) },
   { name: "extension/LICENSE", data: readFileSync(join(root, "LICENSE")) },
+  ...(hasChangelog ? [{ name: "extension/CHANGELOG.md", data: readFileSync(changelogPath) }] : []),
+  ...(hasIcon ? [{ name: "extension/icon.png", data: readFileSync(iconPath) }] : []),
   { name: "extension/out/extension.js", data: readFileSync(jsOutput) },
-]);
+];
+const archiveBuf = buildZipArchive(archiveEntries);
 
 writeFileSync(vsixPath, archiveBuf);
 const bundleBytes = statSync(jsOutput).size;

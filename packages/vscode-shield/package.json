@@ -4,6 +4,13 @@
   "description": "Little Snitch status bar & real-time --mode prompt tool approval popups for AI coding agents (VS Code, Cursor, Windsurf, Antigravity). 100% local, zero telemetry.",
   "version": "2.2.0",
   "publisher": "zt4013",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#0b101b",
+    "theme": "dark"
+  },
+  "pricing": "Free",
+  "qna": "marketplace",
   "author": {
     "name": "Zerui Yang (@Alexriyp)",
     "url": "https://github.com/zt4013/canarywire"
