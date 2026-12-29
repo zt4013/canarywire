@@ -88,6 +88,7 @@ SCAN OPTIONS
                          (critical | high | medium | low)
   -c, --config <file>    Path to .canarywirerc.json suppression policy file
   --no-config            Ignore auto-discovered .canarywirerc.json
+  --no-gitignore         Scan files/directories even when matched by .gitignore
   -b, --baseline <file>  Suppress historical findings matching a baseline JSON file
   --update-baseline      Write/update the baseline file from current active findings
   --no-redact            Show full paths instead of ~
@@ -364,6 +365,7 @@ async function main(argv: string[]): Promise<number> {
         "fail-on": { type: "string" },
         config: { type: "string", short: "c" },
         "no-config": { type: "boolean" },
+        "no-gitignore": { type: "boolean" },
         baseline: { type: "string", short: "b" },
         "update-baseline": { type: "boolean" },
         "no-redact": { type: "boolean" },
@@ -1170,6 +1172,7 @@ async function main(argv: string[]): Promise<number> {
             redact: values.sarif ? false : !values["no-redact"],
             configPath: values.config,
             noConfig: Boolean(values["no-config"]),
+            noGitignore: Boolean(values["no-gitignore"]),
             baselinePath: values.baseline,
             ignoreBaseline: Boolean(values["update-baseline"]),
           },

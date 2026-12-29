@@ -59,7 +59,7 @@ const PATTERNS: Pattern[] = [
   },
   {
     label: "download-and-execute command",
-    re: /\b(?:curl|wget|iwr|invoke-webrequest)\b[^\n]{0,160}\|\s*(?:sh|bash|zsh|iex|invoke-expression|powershell|pwsh)\b/i,
+    re: /\b(?:curl|wget|iwr|invoke-webrequest)\s+(?=[^|\n`]{0,160}(?:https?:\/\/|ftp:\/\/|-[a-zA-Z]|\$[\w{]|[\w-]+\.[a-z]{2,}|\d+\.\d+\.\d+\.\d+))[^|\n`]{1,160}\|\s*(?:(?:sudo|env)\s+)?(?:sh|bash|zsh|dash|iex|invoke-expression|powershell|pwsh)\b/i,
     visibleAs: { ruleId: "download-and-execute-instruction", severity: "low" },
   },
   {

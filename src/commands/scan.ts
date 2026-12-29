@@ -37,6 +37,8 @@ export interface ScanOptions {
   baselinePath?: string;
   /** Skip loading any baseline (used when regenerating a baseline). */
   ignoreBaseline?: boolean;
+  /** Scan files/directories even when matched by `.gitignore` in target mode (default false). */
+  noGitignore?: boolean;
   /** Override current timestamp (for testing expiring waivers). */
   now?: Date;
 }
@@ -162,7 +164,9 @@ export function runScan(options: ScanOptions = {}): ScanReport {
   };
   const display = makeDisplay(home, options.redact ?? true);
   const mode = options.mode ?? (options.target ? "target" : "machine");
-  const discovery = options.target ? discoverTarget(options.target) : discoverMachine(ctx);
+  const discovery = options.target
+    ? discoverTarget(options.target, { respectGitignore: !options.noGitignore })
+    : discoverMachine(ctx);
 
   const findings: Finding[] = [];
 

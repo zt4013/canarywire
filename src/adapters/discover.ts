@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import type { ConfigFileEntry, DiscoveryResult, ServerEntry, TextFileEntry, TextFileKind } from "../core/types";
 import { parseJsonc, parseToml } from "./parsers";
 
@@ -214,6 +214,141 @@ export function readTextFile(path: string, maxBytes = MAX_FILE_BYTES): string | 
 
 const looksLikeMcpConfig = (file: string): boolean => /mcp/i.test(basename(file)) && /\.(?:json|jsonc)$/i.test(file);
 
+interface GitignoreRule {
+  baseDir: string;
+  negated: boolean;
+  dirOnly: boolean;
+  anchored: boolean;
+  regex: RegExp;
+}
+
+function globToRegExp(glob: string): RegExp {
+  let out = "";
+  let i = 0;
+  while (i < glob.length) {
+    const ch = glob[i]!;
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        if (i === 0 && glob[2] === "/") {
+          out += "(?:.+/)?";
+          i += 3;
+          continue;
+        }
+        if (glob[i - 1] === "/" && glob[i + 2] === "/") {
+          out = out.slice(0, -1) + "(?:/.+/|/)";
+          i += 3;
+          continue;
+        }
+        if (glob[i - 1] === "/" && i + 2 === glob.length) {
+          out = out.slice(0, -1) + "(?:/.*)?";
+          i += 2;
+          continue;
+        }
+        out += ".*";
+        i += 2;
+        continue;
+      }
+      out += "[^/]*";
+      i++;
+      continue;
+    }
+    if (ch === "?") {
+      out += "[^/]";
+      i++;
+      continue;
+    }
+    if ("+.^$()[]{}|\\".includes(ch)) {
+      out += "\\" + ch;
+    } else {
+      out += ch;
+    }
+    i++;
+  }
+  return new RegExp(`^${out}$`);
+}
+
+function parseGitignoreFile(gitignorePath: string): GitignoreRule[] {
+  const raw = readTextFile(gitignorePath);
+  if (!raw) return [];
+  const baseDir = dirname(gitignorePath);
+  const rules: GitignoreRule[] = [];
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    let line = rawLine.replace(/\s+$/, "");
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("\\#") || line.startsWith("\\!")) line = line.slice(1);
+
+    let negated = false;
+    if (line.startsWith("!")) {
+      negated = true;
+      line = line.slice(1);
+    }
+
+    let dirOnly = false;
+    if (line.endsWith("/")) {
+      dirOnly = true;
+      line = line.replace(/\/+$/, "");
+    }
+    if (!line) continue;
+
+    const hasLeadingSlash = line.startsWith("/");
+    if (hasLeadingSlash) line = line.slice(1);
+    const anchored = hasLeadingSlash || line.includes("/");
+
+    rules.push({
+      baseDir,
+      negated,
+      dirOnly,
+      anchored,
+      regex: globToRegExp(line),
+    });
+  }
+  return rules;
+}
+
+function findGitRepoRoot(startDir: string): string | undefined {
+  let cur = resolve(startDir);
+  for (let depth = 0; depth < 8; depth++) {
+    if (existsSync(join(cur, ".git"))) return cur;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+function isIgnoredByRules(fullPath: string, isDir: boolean, rules: readonly GitignoreRule[]): boolean {
+  if (rules.length === 0) return false;
+  let ignored = false;
+
+  for (const rule of rules) {
+    const rel = relative(rule.baseDir, fullPath).replace(/\\/g, "/");
+    if (!rel || rel.startsWith("..")) continue;
+
+    let matched = false;
+    if (rule.anchored) {
+      if (rule.dirOnly) {
+        matched = (isDir && rule.regex.test(rel)) || rel.split("/").slice(0, -1).some((_, idx, arr) => rule.regex.test(arr.slice(0, idx + 1).join("/")));
+      } else {
+        matched = rule.regex.test(rel);
+      }
+    } else {
+      const segments = rel.split("/");
+      const limit = rule.dirOnly && !isDir ? segments.length - 1 : segments.length;
+      for (let i = 0; i < limit; i++) {
+        if (rule.regex.test(segments[i]!)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+
+    if (matched) ignored = !rule.negated;
+  }
+
+  return ignored;
+}
+
 class Collector {
   readonly result: DiscoveryResult = { servers: [], files: [], configs: [], errors: [] };
   private seenFiles = new Set<string>();
@@ -256,8 +391,22 @@ class Collector {
     this.result.files.push({ client, kind, path } satisfies TextFileEntry);
   }
 
-  walk(client: string, kind: TextFileKind, dir: string, depth = 0): void {
+  walk(
+    client: string,
+    kind: TextFileKind,
+    dir: string,
+    depth = 0,
+    opts: { respectGitignore?: boolean; inheritedRules?: GitignoreRule[] } = {},
+  ): void {
     if (depth > MAX_DEPTH || this.fileBudget <= 0) return;
+    let rules = opts.inheritedRules ?? [];
+    if (opts.respectGitignore) {
+      const localGitignore = join(dir, ".gitignore");
+      if ((depth > 0 || rules.length === 0) && existsSync(localGitignore)) {
+        rules = [...rules, ...parseGitignoreFile(localGitignore)];
+      }
+    }
+
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -267,8 +416,11 @@ class Collector {
     for (const e of entries) {
       const full = join(dir, e.name);
       if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name)) this.walk(client, kind, full, depth + 1);
+        if (SKIP_DIRS.has(e.name)) continue;
+        if (opts.respectGitignore && isIgnoredByRules(full, true, rules)) continue;
+        this.walk(client, kind, full, depth + 1, { respectGitignore: opts.respectGitignore, inheritedRules: rules });
       } else if (e.isFile()) {
+        if (opts.respectGitignore && isIgnoredByRules(full, false, rules)) continue;
         if (TEXT_EXT.has(extname(e.name).toLowerCase())) this.addTextFile(client, kind, full);
         else if (looksLikeMcpConfig(full)) this.addConfig(client, full);
       }
@@ -287,8 +439,13 @@ export function discoverMachine(ctx: DiscoverContext): DiscoveryResult {
   return col.result;
 }
 
+export interface DiscoverTargetOptions {
+  /** Skip files and directories matched by `.gitignore` when walking a target directory (default: true). */
+  respectGitignore?: boolean;
+}
+
 /** Scan one arbitrary file or directory (e.g. a skill you are about to install). */
-export function discoverTarget(target: string): DiscoveryResult {
+export function discoverTarget(target: string, opts: DiscoverTargetOptions = {}): DiscoveryResult {
   const col = new Collector();
   const abs = resolve(target);
   const st = safeStat(abs);
@@ -297,7 +454,20 @@ export function discoverTarget(target: string): DiscoveryResult {
     return col.result;
   }
   if (st.isDir) {
-    col.walk("target", "other", abs);
+    const respectGitignore = opts.respectGitignore ?? true;
+    const seedRules: GitignoreRule[] = [];
+    if (respectGitignore) {
+      const repoRoot = findGitRepoRoot(abs);
+      if (repoRoot) {
+        const rootIgnore = join(repoRoot, ".gitignore");
+        if (existsSync(rootIgnore)) seedRules.push(...parseGitignoreFile(rootIgnore));
+      }
+      if (!repoRoot || canonical(repoRoot) !== canonical(abs)) {
+        const targetIgnore = join(abs, ".gitignore");
+        if (existsSync(targetIgnore)) seedRules.push(...parseGitignoreFile(targetIgnore));
+      }
+    }
+    col.walk("target", "other", abs, 0, { respectGitignore, inheritedRules: seedRules });
   } else if (/\.(?:json|jsonc|toml)$/i.test(abs)) {
     col.addConfig("target", abs);
   } else {

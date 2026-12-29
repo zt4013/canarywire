@@ -9,13 +9,13 @@
   - `$(flame) CanaryWire: TAINTED (N)` — turns red immediately when any MCP tool or native agent hook reads sensitive credentials, arming cross-tool & split-exfil taint tracking.
   - `$(bell-dot) CanaryWire: N APPROVALS` — pulses warning/error color whenever `--mode prompt` pauses an AI tool call.
 - **In-Editor Approval Prompts**: Approve (`Allow Once`, `Allow Tool (Session)`) or `Deny` paused tool/shell calls directly inside your IDE notification toast or QuickPick menu (`CanaryWire: Open Live Shield Control Menu`) without switching to a browser tab.
-- **Featherweight (~12 KB `.vsix`, 0 runtime npm dependencies)**.
+- **Featherweight (`13.7 KB` CJS bundle, `33.5 KB` `.vsix` with `128×128` icon, 0 runtime npm dependencies)**.
 
 ---
 
 ## Download or Build (`.vsix`)
 
-Prebuilt `canarywire-vscode-shield-2.2.0.vsix` (~10 KB) is attached to [GitHub Releases](https://github.com/zt4013/canarywire/releases/latest), or build locally from the repository root:
+Prebuilt `canarywire-vscode-shield-2.2.0.vsix` (`33.5 KB`) is attached to [GitHub Releases](https://github.com/zt4013/canarywire/releases/latest), or build locally from the repository root:
 
 ```bash
 npm install

@@ -161,7 +161,7 @@ Detects 12 high-signal risk classes with near-zero false positives:
 - **Invisible Unicode**: Unicode Tag smuggling (`U+E0000–U+E007F`, decoded to plaintext), BiDi Trojan-Source overrides, stray zero-width/variation selectors (emoji ZWJ, Persian ZWNJ, leading BOM, keycaps, and CJK IVS are explicitly allow-listed).
 - **Prompt Injection**: instruction overrides, concealment directives, SSH/cloud key read directives; escalated to `critical` when concealed inside Markdown HTML comments (`<!-- -->`).
 - **Secrets & Supply Chain**: vendor-prefixed secrets + Shannon entropy filter (masked previews only), `curl | sh` launchers, unpinned `npx -y` / `uvx` packages, plain-HTTP remote endpoints, over-broad filesystem roots (`/`, `~`, `$HOME`), and toxic `filesystem/shell + network` capability combos.
-- **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable). Supports `--json`, `--sarif` (SARIF 2.1.0 for GitHub Code Scanning), `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), `--fail-on <critical|high|medium|low>`, `.canarywirerc.json` suppression policies (`--config` / `--no-config`, with glob matching & optional ISO `expires` dates), and incremental baselines (`--baseline` / `--update-baseline`).
+- **Screenshot-safe by default**: home paths are redacted to `~` (`--no-redact` to disable), and directory scans respect `.gitignore` by default (`--no-gitignore` to scan ignored paths). Supports `--json`, `--sarif` (SARIF 2.1.0 for GitHub Code Scanning), `--html` (with optional `-o <file>` for a zero-dependency dark single-file HTML audit report), `--fail-on <critical|high|medium|low>`, `.canarywirerc.json` suppression policies (`--config` / `--no-config`, with glob matching & optional ISO `expires` dates), and incremental baselines (`--baseline` / `--update-baseline`).
 - **Git History Dry-Run (`--wall-of-shame`)**: see how many of your past commits CanaryWire would have blocked *before* turning on enforcement. Streams `git log -p -U0` (100% local, zero telemetry), attributes findings only to added lines, runs full `inspectServer` checks on historical MCP config snapshots (blaming only newly introduced rules vs. parent commit), masks secrets, and defaults to exit code `0` (pass `--fail-on` to exit `2`):
   ```bash
   npx canarywire scan --wall-of-shame
@@ -170,15 +170,16 @@ Detects 12 high-signal risk classes with near-zero false positives:
   npx canarywire scan --wall-of-shame --branch main --json
   ```
 
-### 1b. Official GitHub Action (`zt4013/canarywire@v2.1.0`)
-Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:` and `baseline:` inputs):
+### 1b. Official GitHub Action (`zt4013/canarywire@v2.2.0`)
+Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and Ed25519-verified MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:`, `baseline:`, `verify-lock:`, and `public-key:` inputs):
 
 ```yaml
-- uses: zt4013/canarywire@v2.1.0
+- uses: zt4013/canarywire@v2.2.0
   with:
     path: "."
     fail-on: "high"
     baseline: "canarywire.baseline.json" # optional: only fail on new findings
+    verify-lock: "false" # optional: set "true" (+ public-key) to verify canarywire.lock.json
     upload-sarif: "true" # requires `security-events: write`
 ```
 
@@ -269,7 +270,7 @@ npx canarywire daemon --webhook https://hooks.slack.com/services/... --webhook-s
 - **Indirect injection defense on `PostToolUse`**: scans tool responses for invisible `U+E0000` Unicode Tags and prompt-injection wording, injecting security warnings back to the agent.
 
 ### 4e. IDE Status-Bar Shield Extension (`packages/vscode-shield`)
-Bring `canarywire daemon` and `--mode prompt` directly into **VS Code, Cursor, Windsurf, and Antigravity IDE** via a ~12 KB zero-dependency `.vsix` extension:
+Bring `canarywire daemon` and `--mode prompt` directly into **VS Code, Cursor, Windsurf, and Antigravity IDE** via a featherweight zero-dependency `.vsix` extension (`13.7 KB` CJS bundle · `33.5 KB` `.vsix` with `128×128` icon):
 
 ```bash
 npm run build:vscode
@@ -288,8 +289,8 @@ npx canarywire init --dry-run
 # Wrap project-local stdio MCP configs (.canarywire.bak backup) + install fenced Git pre-commit hook
 npx canarywire init
 
-# Full v2.1.0 shield: wrap stdio (--isolate) + proxy remote MCPs via daemon + install Claude/Cursor hooks
-npx canarywire init --all-guards --mode prompt
+# Full v2.2.0 shield: wrap stdio (--isolate) + proxy remote MCPs via daemon + install all 5 client hooks
+npx canarywire init --all-guards --hook-clients all --mode prompt
 
 # Also protect machine-wide AI client configs & scaffold policy/baseline for legacy repos
 npx canarywire init --global --with-baseline

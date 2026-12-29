@@ -132,6 +132,40 @@ describe("target mode", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("respects .gitignore by default in directory scans and scans ignored files when noGitignore or explicit file target is passed", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cw-gitignore-"));
+    try {
+      mkdirSync(join(dir, ".git"), { recursive: true });
+      mkdirSync(join(dir, "x-assets"), { recursive: true });
+      mkdirSync(join(dir, "skills"), { recursive: true });
+      writeFileSync(join(dir, ".gitignore"), "x-assets/\nPRIVATE_*.md\n!PRIVATE_KEEP.md\n", "utf8");
+      writeFileSync(join(dir, "x-assets", "ansi.txt"), "capture \u001b[31mRED\u001b[0m\n", "utf8");
+      writeFileSync(join(dir, "PRIVATE_DRAFT.md"), `Draft.${toTagChars("ignored hidden tag")}\n`, "utf8");
+      writeFileSync(join(dir, "PRIVATE_KEEP.md"), "# Negated rule stays scanned\nClean text.\n", "utf8");
+      writeFileSync(join(dir, "skills", "SKILL.md"), "# Clean skill\nAll good.\n", "utf8");
+
+      const defaultReport = runScan({ target: dir, home: dir, redact: true, noConfig: true });
+      expect(defaultReport.grade).toBe("A+");
+      expect(defaultReport.findings).toHaveLength(0);
+      expect(defaultReport.counts.files).toBe(2); // PRIVATE_KEEP.md + skills/SKILL.md
+
+      const unignoredReport = runScan({ target: dir, home: dir, redact: true, noConfig: true, noGitignore: true });
+      expect(unignoredReport.findings.map((f) => f.ruleId)).toEqual(
+        expect.arrayContaining(["hidden-unicode-control", "hidden-unicode-unicode-tag"]),
+      );
+
+      const directFileReport = runScan({
+        target: join(dir, "PRIVATE_DRAFT.md"),
+        home: dir,
+        redact: true,
+        noConfig: true,
+      });
+      expect(directFileReport.findings.map((f) => f.ruleId)).toContain("hidden-unicode-unicode-tag");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("terminal safety", () => {

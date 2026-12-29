@@ -39,6 +39,14 @@ inputs:
     description: "Also run `canarywire verify` against canarywire.lock.json to block rug-pull drift"
     required: false
     default: "false"
+  public-key:
+    description: "Optional path to a trusted Ed25519 public key PEM file for `canarywire verify --public-key`"
+    required: false
+    default: ""
+  require-signature:
+    description: "Fail `canarywire verify` if canarywire.lock.json is unsigned (true/false)"
+    required: false
+    default: "false"
   version:
     description: "CanaryWire npm version to execute (default: latest)"
     required: false
@@ -58,7 +66,7 @@ runs:
     - name: Setup Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: "20"
+        node-version: "22"
 
     - name: Run CanaryWire SARIF Security Scan
       id: scan
@@ -71,6 +79,8 @@ runs:
         CW_CONFIG: ${{ inputs.config }}
         CW_BASELINE: ${{ inputs.baseline }}
         CW_VERIFY_LOCK: ${{ inputs.verify-lock }}
+        CW_PUBLIC_KEY: ${{ inputs.public-key }}
+        CW_REQUIRE_SIG: ${{ inputs.require-signature }}
         CW_VERSION: ${{ inputs.version }}
       run: |
         set +e
@@ -98,8 +108,15 @@ runs:
 
         VERIFY_CODE=0
         if [ "${CW_VERIFY_LOCK}" = "true" ]; then
-          echo "Running: npx --yes ${PKG} verify ${CW_PATH}"
-          npx --yes "${PKG}" verify "${CW_PATH}"
+          VERIFY_ARGS=("verify" "${CW_PATH}")
+          if [ -n "${CW_PUBLIC_KEY}" ]; then
+            VERIFY_ARGS+=("--public-key" "${CW_PUBLIC_KEY}")
+          fi
+          if [ "${CW_REQUIRE_SIG}" = "true" ]; then
+            VERIFY_ARGS+=("--require-signature")
+          fi
+          echo "Running: npx --yes ${PKG} ${VERIFY_ARGS[*]}"
+          npx --yes "${PKG}" "${VERIFY_ARGS[@]}"
           VERIFY_CODE=$?
         fi
 
