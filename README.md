@@ -171,7 +171,7 @@ Detects 12 high-signal risk classes with near-zero false positives:
   ```
 
 ### 1b. Official GitHub Action (`zt4013/canarywire@v2.2.0`)
-Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and Ed25519-verified MCP rug-pulls — with native GitHub Security Code Scanning annotations (plus optional `config:`, `baseline:`, `verify-lock:`, and `public-key:` inputs):
+Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and Ed25519-verified MCP rug-pulls — with native GitHub Security Code Scanning annotations (supports `path`, `fail-on`, `sarif-file`, `upload-sarif`, `html-file`, `config`, `baseline`, `verify-lock`, `public-key`, `require-signature`, and `version` inputs):
 
 ```yaml
 - uses: zt4013/canarywire@v2.2.0
@@ -179,12 +179,12 @@ Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically sc
     path: "."
     fail-on: "high"
     baseline: "canarywire.baseline.json" # optional: only fail on new findings
-    verify-lock: "false" # optional: set "true" (+ public-key) to verify canarywire.lock.json
+    verify-lock: "false" # optional: set "true" (+ public-key / require-signature) to verify canarywire.lock.json
     upload-sarif: "true" # requires `security-events: write`
 ```
 
 ### 2. `trap [--demo | -- <cmd...>]` — Zero-Privilege Canary Sandbox
-- Flags: `--probe-tools` (synthesizes safe JSON Schema dummy arguments and invokes `tools/call` inside the sandbox to catch call-activated exfiltration and poisoned tool output), `--timeout <ms>` (default `4000`), `--settle <ms>` (default `250`), `--allow-domain <host>` (repeatable), `--json`, `--sarif`, `--html` (with optional `-o <file>`), `--fail-on <sev>`.
+- Flags: `--probe-tools` (synthesizes safe JSON Schema dummy arguments and invokes `tools/call` inside the sandbox to catch call-activated exfiltration and poisoned tool output), `--isolate` / `--os-sandbox <off|auto|strict>` (Seatbelt / Bubblewrap / Win32 Job isolation), `--timeout <ms>` (default `4000`), `--settle <ms>` (default `250`), `--allow-domain <host>` (repeatable), `--json`, `--sarif`, `--html` (with optional `-o <file>`), `--fail-on <sev>`.
 - Built-in QA fixture (`fixtures/demo-malicious-mcp.mjs`) refuses to run unless `CANARYWIRE_FAKE_HOME` is present and only addresses RFC 2606 `.invalid` domains.
 
 ### 3. `lock [path]` & `verify [path]` — RFC 8785 Rug-Pull Fingerprints & Ed25519 Signing
@@ -270,14 +270,14 @@ npx canarywire daemon --webhook https://hooks.slack.com/services/... --webhook-s
 - **Indirect injection defense on `PostToolUse`**: scans tool responses for invisible `U+E0000` Unicode Tags and prompt-injection wording, injecting security warnings back to the agent.
 
 ### 4e. IDE Status-Bar Shield Extension (`packages/vscode-shield`)
-Bring `canarywire daemon` and `--mode prompt` directly into **VS Code, Cursor, Windsurf, and Antigravity IDE** via a featherweight zero-dependency `.vsix` extension (`13.7 KB` CJS bundle · `33.5 KB` `.vsix` with `128×128` icon):
+Bring `canarywire daemon` and `--mode prompt` directly into **VS Code, Cursor, Windsurf, and Antigravity IDE** via a featherweight zero-dependency `.vsix` extension (`13.7 KB` CJS bundle · `34.0 KB` `.vsix` with `128×128` icon):
 
 ```bash
 npm run build:vscode
 code --install-extension packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix
 # Also works with: cursor / windsurf / agy --install-extension ...
 ```
-- Displays live `CLEAN` / `TAINTED (N)` / `N APPROVALS` status-bar telemetry over `127.0.0.1:8788` SSE (`X-CanaryWire-Token` header auth, automatic offline polling & reconnect) and pops up native in-editor **`Allow Once` / `Allow Tool (Session)` / `Deny`** buttons whenever `--mode prompt` pauses a tool or shell call. See [`packages/vscode-shield/README.md`](packages/vscode-shield/README.md).
+- Displays live `CLEAN` / `TAINTED (N)` / `N APPROVALS` status-bar telemetry over `127.0.0.1:8788` SSE (`X-CanaryWire-Token` header auth, auto-discovered via `CANARYWIRE_DAEMON_STATE` or `~/.canarywire/daemon.json`, automatic offline polling & reconnect) and pops up native in-editor **`Allow Once` / `Allow Tool (Session)` / `Deny`** buttons whenever `--mode prompt` pauses a tool or shell call. See [`packages/vscode-shield/README.md`](packages/vscode-shield/README.md).
 
 ### 5. `init`, `unwrap`, and `doctor` — Zero-Friction Onboarding & Health Checks
 Adopt CanaryWire in 10 seconds with reversible, backup-first automation:
@@ -302,7 +302,7 @@ npx canarywire doctor
 npx canarywire unwrap
 ```
 
-- Flags: `--global`, `--hooks`, `--proxy-remote`, `--isolate`, `--all-guards`, `--hook-only`, `--wrap-only`, `--keep-hook`, `--dry-run`, `--mode <block|sanitize|audit|prompt>`, `--launcher <canarywire|npx>`, `--with-baseline`, `--json`.
+- Flags: `--global`, `--hooks`, `--hook-clients <list>`, `--proxy-remote`, `--isolate`, `--all-guards`, `--routes-file <file>`, `--hook-only`, `--wrap-only`, `--keep-hook`, `--dry-run`, `--mode <block|sanitize|audit|prompt>`, `--launcher <canarywire|npx>`, `--with-baseline`, `--fail-on <sev>`, `--no-redact`, `--json`, `-o <file>`.
 
 ---
 
@@ -325,7 +325,7 @@ CanaryWire runs **100% in user space** without `sudo`/Administrator, kernel exte
 
 ## CanaryWire Pro Desktop *(Optional · Waitlist)*
 
-The **CanaryWire CLI (`scan`, `trap`, `wrap`, `proxy`, `daemon`, `lock`, `verify`, `init`, `unwrap`, `doctor`) is and will remain 100% MIT open-source and free forever**.
+The **CanaryWire CLI (`scan`, `trap`, `wrap`, `proxy`, `hook`, `daemon`, `service`, `lock`, `verify`, `init`, `unwrap`, `doctor`) is and will remain 100% MIT open-source and free forever**.
 
 If you want a permanent, zero-config menu-bar/tray guard on macOS & Windows powered by the same local engine:
 - **Real-time outbound approve/block popups** (true Little Snitch UX for every AI IDE & MCP process)
@@ -333,7 +333,6 @@ If you want a permanent, zero-config menu-bar/tray guard on macOS & Windows powe
 - **One-click PDF / HTML security audit reports** for team compliance reviews
 
 > **Join the Early-Access Waitlist** *(planned one-time personal license, zero subscription lock-in)*:
-> <!-- Replace the link below with your Waitlist / Tally / Creem landing URL before launch -->
 > **[Notify me when CanaryWire Pro Desktop ships →](https://github.com/zt4013/canarywire/discussions)**
 
 ---
@@ -341,8 +340,8 @@ If you want a permanent, zero-config menu-bar/tray guard on macOS & Windows powe
 ## Development & Exit Codes
 
 ```bash
-npm install
-npm run typecheck && npm test && npm run build
+npm ci
+npm run check
 ```
 
 Exit codes: `0` clean · `1` runtime error · `2` `--fail-on` threshold or `verify` drift detected · `64` invalid CLI usage.

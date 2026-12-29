@@ -31,9 +31,12 @@
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "scan": "node dist/cli.js scan",
-    "demo": "node dist/cli.js scan --demo",
-    "prepublishOnly": "npm run typecheck && npm run test && npm run build"
+    "test:unit": "vitest run --exclude tests/scan.integration.test.ts --exclude tests/vscode-shield.test.ts",
+    "test:integration": "vitest run tests/scan.integration.test.ts tests/vscode-shield.test.ts",
+    "check": "npm run typecheck && npm run build && npm run build:vscode && npm run test",
+    "scan": "npm run --silent build && node dist/cli.js scan",
+    "demo": "npm run --silent build && node dist/cli.js scan --demo",
+    "prepublishOnly": "npm run check"
   },
   "keywords": [
     "mcp",

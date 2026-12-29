@@ -5,8 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { runWrap } from "../src/commands/wrap";
 import { buildToolSnapshot } from "../src/core/lockfile";
 import { stripInvisibleUnicode } from "../src/core/unicode";
@@ -158,12 +157,6 @@ describe("StdioMcpFirewall unit rules", () => {
 
 describe("end-to-end canarywire wrap runtime firewall", () => {
   const cliPath = resolve(process.cwd(), "dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliPath)) {
-      await tsupBuild({ silent: true });
-    }
-  });
 
   it("transparently wraps a live MCP server, forwards allowlisted HTTP, blocks unapproved egress, sanitizes output, and writes NDJSON audit log", async () => {
     // 1) Start a local mock upstream HTTP server representing an allowlisted API

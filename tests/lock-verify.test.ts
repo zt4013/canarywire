@@ -2,8 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { runLock } from "../src/commands/lock";
 import { runVerify } from "../src/commands/verify";
 import { canonicalHash, canonicalizeJson } from "../src/core/canonical";
@@ -240,21 +239,6 @@ describe("live MCP rug-pull lock & verify end-to-end", () => {
 
 describe("built CLI lock/verify subprocess exit codes", () => {
   const cliDist = resolve("dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliDist)) {
-      await tsupBuild({
-        entry: { cli: "src/cli.ts" },
-        format: ["esm"],
-        platform: "node",
-        target: "node20",
-        outDir: "dist",
-        clean: false,
-        noExternal: [/.*/],
-        silent: true,
-      });
-    }
-  });
 
   it("runs built dist/cli.js lock -> verify (0) -> mutate -> verify (2)", () => {
     const dir = makeTempDir("canarywire-cli-lock-");

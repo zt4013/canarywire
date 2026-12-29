@@ -2,8 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import type { TrapReport } from "../src/commands/trap";
 import type { VerifyReport } from "../src/commands/verify";
 import { renderTrapHtmlReport, renderVerifyHtmlReport } from "../src/ui/html-report";
@@ -129,12 +128,6 @@ describe("trap & verify HTML / SARIF 2.1.0 renderers", () => {
 
 describe("CLI end-to-end --html & --sarif for trap and verify", () => {
   const cliPath = resolve(process.cwd(), "dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliPath)) {
-      await tsupBuild({ silent: true });
-    }
-  });
 
   it("exports HTML and SARIF 2.1.0 files from `trap --demo`", () => {
     const dir = makeTempDir("cw-trap-export-");

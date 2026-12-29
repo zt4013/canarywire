@@ -9,13 +9,13 @@
   - `$(flame) CanaryWire: TAINTED (N)` — turns red immediately when any MCP tool or native agent hook reads sensitive credentials, arming cross-tool & split-exfil taint tracking.
   - `$(bell-dot) CanaryWire: N APPROVALS` — pulses warning/error color whenever `--mode prompt` pauses an AI tool call.
 - **In-Editor Approval Prompts**: Approve (`Allow Once`, `Allow Tool (Session)`) or `Deny` paused tool/shell calls directly inside your IDE notification toast or QuickPick menu (`CanaryWire: Open Live Shield Control Menu`) without switching to a browser tab.
-- **Featherweight (`13.7 KB` CJS bundle, `33.5 KB` `.vsix` with `128×128` icon, 0 runtime npm dependencies)**.
+- **Featherweight (`13.7 KB` CJS bundle, `34.0 KB` `.vsix` with `128×128` icon, 0 runtime npm dependencies, VS Code `^1.82.0`)**.
 
 ---
 
 ## Download or Build (`.vsix`)
 
-Prebuilt `canarywire-vscode-shield-2.2.0.vsix` (`33.5 KB`) is attached to [GitHub Releases](https://github.com/zt4013/canarywire/releases/latest), or build locally from the repository root:
+Prebuilt `canarywire-vscode-shield-2.2.0.vsix` (`34.0 KB`) is attached to [GitHub Releases](https://github.com/zt4013/canarywire/releases/latest), or build locally from the repository root:
 
 ```bash
 npm install
@@ -60,7 +60,7 @@ Or open the Extensions pane (`Ctrl+Shift+X` / `Cmd+Shift+X`) -> **`...` menu** -
 
 | Setting | Default | Description |
 |---|---|---|
-| `canarywire.daemonStatePath` | `""` | Custom path to `daemon.json` (defaults to `~/.canarywire/daemon.json`). |
+| `canarywire.daemonStatePath` | `""` | Custom path to `daemon.json` (defaults to `CANARYWIRE_DAEMON_STATE` or `~/.canarywire/daemon.json`). |
 | `canarywire.daemonUrl` | `""` | Optional localhost URL override (`http://127.0.0.1:8788`). |
 | `canarywire.promptNotifications` | `true` | Show native IDE `Allow Once` / `Allow Tool (Session)` / `Deny` popups on `--mode prompt`. |
 | `canarywire.blockNotifications` | `true` | Show IDE warning toast when CanaryWire blocks a `critical` or `high` threat. |

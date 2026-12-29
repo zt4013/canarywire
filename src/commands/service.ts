@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readDaemonDescriptor } from "../sandbox/daemon-client";
+import type { WebhookFormat } from "../sandbox/webhook";
 import { makeDisplay, packageVersion } from "./scan";
 
 /**
@@ -45,6 +46,7 @@ export interface ServiceOptions {
   auditLogPath?: string;
   routesPath?: string;
   webhookUrls?: string[];
+  webhookFormat?: WebhookFormat;
   webhookSecretEnv?: string;
   dryRun?: boolean;
   redact?: boolean;
@@ -115,11 +117,15 @@ function defaultBackgroundSpawner(cmd: string, args: string[]): number | undefin
 function resolveDefaultCliScriptPath(): string {
   try {
     const here = dirname(fileURLToPath(import.meta.url));
-    const candidateDist = resolve(here, "cli.js");
-    if (existsSync(candidateDist)) return candidateDist;
-    const candidateParent = resolve(here, "..", "cli.js");
-    if (existsSync(candidateParent)) return candidateParent;
-    return resolve(here, "..", "cli.ts");
+    const candidates = [
+      resolve(here, "cli.js"),
+      resolve(here, "..", "cli.js"),
+      resolve(here, "..", "..", "dist", "cli.js"),
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) return candidate;
+    }
+    return resolve(process.argv[1] ?? "canarywire");
   } catch {
     return resolve(process.argv[1] ?? "canarywire");
   }
@@ -154,6 +160,7 @@ export function buildDaemonCommandSpec(opts: {
   auditLogPath?: string;
   routesPath?: string;
   webhookUrls?: string[];
+  webhookFormat?: WebhookFormat;
   webhookSecretEnv?: string;
 }): ServiceCommandSpec {
   const executable = opts.execPath ?? process.execPath;
@@ -172,6 +179,9 @@ export function buildDaemonCommandSpec(opts: {
   }
   for (const wh of opts.webhookUrls ?? []) {
     if (wh.trim()) daemonArgs.push("--webhook", wh.trim());
+  }
+  if (opts.webhookFormat && opts.webhookFormat !== "auto") {
+    daemonArgs.push("--webhook-format", opts.webhookFormat);
   }
   if (opts.webhookSecretEnv?.trim()) {
     daemonArgs.push("--webhook-secret-env", opts.webhookSecretEnv.trim());
@@ -324,6 +334,7 @@ export function runService(opts: ServiceOptions): ServiceReport {
     auditLogPath: opts.auditLogPath,
     routesPath: opts.routesPath,
     webhookUrls: opts.webhookUrls,
+    webhookFormat: opts.webhookFormat,
     webhookSecretEnv: opts.webhookSecretEnv,
   });
   const commandLine = buildWindowsRunRegistryValue(spec);

@@ -2,8 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { runScan } from "../src/commands/scan";
 import {
   buildBaseline,
@@ -170,12 +169,6 @@ describe(".canarywirerc.json policy suppressions", () => {
 
 describe("baseline generation, line-shift stability, and CLI E2E", () => {
   const cliPath = resolve(process.cwd(), "dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliPath)) {
-      await tsupBuild({ silent: true });
-    }
-  });
 
   it("writes secret-free baseline, survives line shifts and --sarif mode, and fails only on new findings", () => {
     const dir = makeTempDir("canarywire-baseline-e2e-");

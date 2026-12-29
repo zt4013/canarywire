@@ -5,8 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { startDaemon } from "../src/commands/daemon";
 import type { DaemonServer } from "../src/commands/daemon";
 import { startMcpProxy } from "../src/commands/proxy";
@@ -557,12 +556,6 @@ rl.on("line", (line) => {
 
 describe("CLI validation for `canarywire daemon` and Phase 2.2 flags", () => {
   const cliPath = resolve(process.cwd(), "dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliPath)) {
-      await tsupBuild({ silent: true });
-    }
-  });
 
   it("documents daemon & Phase 2.2 flags in --help and rejects invalid flags cleanly", () => {
     const help = spawnSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });

@@ -188,6 +188,7 @@ describe("canarywire init, unwrap, and doctor", () => {
 
   it("runs built CLI `init --dry-run --json` and `doctor --json` cleanly", () => {
     const cliPath = resolve("dist/cli.js");
+    expect(existsSync(cliPath)).toBe(true);
     const repo = makeTempDir();
     gitInit(repo);
 

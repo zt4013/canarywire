@@ -11,9 +11,10 @@
  */
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = resolve(".");
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "build-sea");
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const isWin = process.platform === "win32";

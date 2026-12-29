@@ -122,11 +122,19 @@ WRAP OPTIONS
   --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
   --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
   --no-taint             Disable cross-tool session taint tracking (enabled by default)
+  --no-path-guard        Disable built-in Self-Tamper & protected control-file write guard
+  --no-network-guard     Disable egress proxy/shims (run stdio JSON-RPC firewall only)
+  -c, --config <file>    Path to .canarywirerc.json runtime capability & webhook policy
+  --no-config            Ignore auto-discovered .canarywirerc.json
   --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
+  --daemon-token <tok>   Explicit canarywire daemon bearer token override
   --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
   --os-sandbox <mode>    OS-level process isolation: off | auto | strict (default: off)
   --isolate              Shorthand for \`--os-sandbox auto\` (Seatbelt / Bubblewrap / Win32 Job)
-  --no-network-guard     Disable egress proxy/shims (run stdio JSON-RPC firewall only)
+  --webhook <https-url>  Opt-in redacted alert webhook URL (repeatable; zero telemetry if omitted)
+  --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
+  --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
+  --webhook-secret <sec> Direct HMAC-SHA256 webhook secret (prefer --webhook-secret-env)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
 
@@ -144,24 +152,36 @@ PROXY OPTIONS
   --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
   --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
   --no-taint             Disable cross-tool session taint tracking (enabled by default)
+  --no-path-guard        Disable built-in Self-Tamper & protected control-file write guard
+  -c, --config <file>    Path to .canarywirerc.json runtime capability & webhook policy
+  --no-config            Ignore auto-discovered .canarywirerc.json
   --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
+  --daemon-token <tok>   Explicit canarywire daemon bearer token override
   --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
+  --webhook <https-url>  Opt-in redacted alert webhook URL (repeatable; zero telemetry if omitted)
+  --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
+  --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
+  --webhook-secret <sec> Direct HMAC-SHA256 webhook secret (prefer --webhook-secret-env)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
 
 HOOK OPTIONS
   --client <kind>        Hook dialect: auto | claude | cursor | gemini | windsurf | antigravity
-  --mode <mode>          Enforcement mode: block | audit | prompt (default: block)
-  --dlp <action>         Outbound tool-arg DLP: block | audit | off (inherits --mode)
+  --mode <mode>          Enforcement mode: block | sanitize | audit | prompt (default: block)
+  --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
   --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
   --no-taint             Disable cross-tool session taint tracking (enabled by default)
   --no-shell-guard       Disable built-in Bash / shell exfiltration & pipe-to-shell guard
   --no-path-guard        Disable built-in Self-Tamper & protected control-file write guard
   --strict-exit          Return exit code 2 (stderr) on deny instead of JSON permissionDecision
+  -c, --config <file>    Path to .canarywirerc.json runtime capability & webhook policy
+  --no-config            Ignore auto-discovered .canarywirerc.json
   --webhook <https-url>  Opt-in redacted alert webhook URL (repeatable; zero telemetry if omitted)
   --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
   --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
+  --webhook-secret <sec> Direct HMAC-SHA256 webhook secret (prefer --webhook-secret-env)
   --daemon <url>         Explicit canarywire daemon URL (auto-discovers ~/.canarywire/daemon.json)
+  --daemon-token <tok>   Explicit canarywire daemon bearer token override
   --prompt-timeout <ms>  Interactive approval timeout in --mode prompt (default: 30000, fail-closed)
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners
@@ -169,54 +189,68 @@ HOOK OPTIONS
 DAEMON & SERVICE OPTIONS
   --port <n>             Local dashboard & IPC port (default: 8788)
   --host <addr>          Local bind address (default: 127.0.0.1)
-  --route <slug=url>     Mount a remote MCP server at /mcp/<slug> (repeatable)
+  --route <slug=url>     In \`daemon\`, mount a remote MCP server at /mcp/<slug> (repeatable)
   --routes-file <file>   Custom routes registry JSON (default: ~/.canarywire/routes.json)
+  --mode <mode>          In \`daemon\`, default mode for --route entries: block | sanitize | audit | prompt
+  -c, --config <file>    In \`daemon\`, path to .canarywirerc.json runtime capability & webhook policy
+  --no-config            In \`daemon\`, ignore auto-discovered .canarywirerc.json
   --webhook <https-url>  Opt-in redacted alert webhook URL (repeatable; zero telemetry if omitted)
   --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
   --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
-  --no-notify            Disable native desktop notifications on --mode prompt
+  --webhook-secret <sec> In \`daemon\`, direct HMAC-SHA256 webhook secret (prefer --webhook-secret-env)
+  --no-notify            In \`daemon\`, disable native desktop notifications on --mode prompt
   --audit-log <file>     Append all aggregated NDJSON events to a file
-  --quiet                Suppress stderr startup/prompt banners
+  --quiet                In \`daemon\`, suppress stderr startup/prompt banners
+  --dry-run              In \`service\`, preview autostart definition changes without writing
+  --json                 In \`service\`, output machine-readable JSON status/install report
+  -o, --out <file>       In \`service --json\`, write JSON report to a file
+  --no-redact            In \`service\`, show unredacted paths in status output
 
 LOCK / VERIFY OPTIONS
   [path]                 Lock/verify a specific skill or project directory
   --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock/verify tools/prompts/resources
-  --sign                 Sign canarywire.lock.json with local Ed25519 private key (auto-generates if absent)
-  --key <file>           Ed25519 private key PEM path for \`lock --sign\` (default: ~/.canarywire/signing-key.pem)
-  --public-key <file>    Trusted Ed25519 public key PEM path for \`verify\` (enforces signature check)
-  --require-signature    Fail \`verify\` with exit code 2 if lockfile is unsigned
-  -o, --out <file>       Output lockfile path for \`lock\`, or report file for \`verify\` (--html/--sarif/--json)
-  -f, --lockfile <file>  Lockfile path for \`verify\` (default: ./canarywire.lock.json)
+  --sign                 In \`lock\`, sign canarywire.lock.json with local Ed25519 private key
+  --key <file>           In \`lock --sign\`, Ed25519 private key PEM path (default: ~/.canarywire/signing-key.pem)
+  --public-key <file>    In \`verify\`, trusted Ed25519 public key PEM path (enforces signature check)
+  --require-signature    In \`verify\`, fail with exit code 2 if lockfile is unsigned
+  -f, --lockfile <file>  Lockfile path to write in \`lock\` or verify against in \`verify\` (default: ./canarywire.lock.json)
+  -o, --out <file>       In \`lock\`, alias for output lockfile path; in \`verify\`, report file (--html/--sarif/--json)
   --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
   --settle <ms>          Live probe settle window in ms (default: 120)
-  --allow-domain <host>  Allowlisted outbound domain stored in lockfile
+  --allow-domain <host>  In \`lock\`, allowlisted outbound domain stored in lockfile
+  --fail-on <sev>        In \`lock\`, exit with code 2 if probe warnings meet/exceed severity
   --json                 Machine-readable JSON output
-  --sarif                SARIF 2.1.0 JSON for \`verify\` (stdout, or pass -o <file>)
-  --html                 Standalone dark-theme HTML report for \`verify\` (stdout, or pass -o <file>)
+  --sarif                In \`verify\`, SARIF 2.1.0 JSON report (stdout, or pass -o <file>)
+  --html                 In \`verify\`, standalone dark-theme HTML report (stdout, or pass -o <file>)
   --no-redact            Store/compare unredacted paths
 
 INIT / UNWRAP / DOCTOR OPTIONS
   [path]                 Target project directory or MCP config file (default: current directory)
-  --global               Include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
+  --global               In \`init\`/\`unwrap\`, include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
   --hooks                In \`init\`, install native agent hooks (\`canarywire hook\`)
-  --hook-clients <list>  Target hook clients: claude,cursor,gemini,windsurf,antigravity or \`all\`
+  --hook-clients <list>  In \`init\`, target hook clients: claude,cursor,gemini,windsurf,antigravity or \`all\`
   --proxy-remote         In \`init\`, register remote HTTP/SSE MCP servers on daemon \`/mcp/<slug>\`
   --isolate              In \`init\`, include \`--isolate\` OS-sandbox flag in wrapped stdio entries
   --all-guards           In \`init\`, shorthand for \`--hooks --proxy-remote --isolate\`
+  --routes-file <file>   Custom daemon routes registry JSON (default: ~/.canarywire/routes.json)
   --hook-only            In \`init\`, only install/update the Git pre-commit hook
   --wrap-only            In \`init\`, only wrap stdio MCP server configs
   --keep-hook            In \`unwrap\`, keep the Git pre-commit hook intact
-  --dry-run              Preview all planned config/hook changes without writing to disk
-  --mode <mode>          Wrap mode for \`init\`: block | sanitize | audit | prompt (default: block)
-  --launcher <bin>       Launcher written to MCP configs: canarywire | npx (default: canarywire)
+  --dry-run              In \`init\`/\`unwrap\`, preview planned changes without writing to disk
+  --mode <mode>          In \`init\`, wrap mode: block | sanitize | audit | prompt (default: block)
+  --launcher <bin>       In \`init\`, launcher written to MCP configs: canarywire | npx (default: canarywire)
   --with-baseline        In \`init\`, create .canarywirerc.json + initial canarywire.baseline.json
+  --update-baseline      In \`init\`, alias for --with-baseline
+  --fail-on <sev>        In \`init\`, severity threshold written to pre-commit hook & .canarywirerc.json (default: high)
+  --no-redact            Show full paths instead of ~
   --json                 Machine-readable JSON output
+  -o, --out <file>       With \`--json\`, write JSON report to a file
 
 COMMON OPTIONS
   --ascii                Plain ASCII box drawing
   --color / --no-color
   -v, --version          Print version
-  -h, --help             Show this help
+  -h, --help             Show help (pass \`canarywire <command> --help\` for command-specific options & examples)
 
 100% local. No telemetry. Zero outbound packets in default trap mode.`;
 
@@ -226,6 +260,353 @@ const WRAP_MODES = new Set(["block", "sanitize", "audit", "prompt"]);
 const OS_SANDBOX_MODES = new Set(["off", "auto", "strict"]);
 const WEBHOOK_FORMATS = new Set(["auto", "slack", "discord", "feishu", "generic"]);
 const VALID_HOOK_CLIENTS = new Set<string>(["auto", ...HOOK_CONCRETE_CLIENTS]);
+
+type CliCommand =
+  | "scan"
+  | "trap"
+  | "wrap"
+  | "proxy"
+  | "hook"
+  | "daemon"
+  | "service"
+  | "lock"
+  | "verify"
+  | "init"
+  | "unwrap"
+  | "doctor";
+
+const COMMON_FLAGS = new Set(["ascii", "color", "no-color", "version", "help"]);
+
+const COMMAND_ALLOWED_FLAGS: Record<CliCommand, ReadonlySet<string>> = {
+  scan: new Set([
+    "demo",
+    "json",
+    "sarif",
+    "html",
+    "out",
+    "all",
+    "fail-on",
+    "config",
+    "no-config",
+    "no-gitignore",
+    "baseline",
+    "update-baseline",
+    "no-redact",
+    "wall-of-shame",
+    "limit",
+    "since",
+    "author",
+    "branch",
+  ]),
+  trap: new Set([
+    "demo",
+    "probe-tools",
+    "timeout",
+    "settle",
+    "allow-domain",
+    "os-sandbox",
+    "isolate",
+    "json",
+    "sarif",
+    "html",
+    "out",
+    "fail-on",
+  ]),
+  wrap: new Set([
+    "allow-domain",
+    "allow-tool",
+    "deny-tool",
+    "lockfile",
+    "server",
+    "mode",
+    "dlp",
+    "dlp-pattern",
+    "no-taint",
+    "no-path-guard",
+    "no-network-guard",
+    "daemon",
+    "daemon-token",
+    "prompt-timeout",
+    "os-sandbox",
+    "isolate",
+    "config",
+    "no-config",
+    "webhook",
+    "webhook-format",
+    "webhook-secret",
+    "webhook-secret-env",
+    "audit-log",
+    "quiet",
+  ]),
+  proxy: new Set([
+    "upstream",
+    "port",
+    "host",
+    "header",
+    "timeout",
+    "allow-tool",
+    "deny-tool",
+    "lockfile",
+    "server",
+    "mode",
+    "dlp",
+    "dlp-pattern",
+    "no-taint",
+    "no-path-guard",
+    "daemon",
+    "daemon-token",
+    "prompt-timeout",
+    "config",
+    "no-config",
+    "webhook",
+    "webhook-format",
+    "webhook-secret",
+    "webhook-secret-env",
+    "audit-log",
+    "quiet",
+  ]),
+  hook: new Set([
+    "client",
+    "mode",
+    "dlp",
+    "dlp-pattern",
+    "no-taint",
+    "no-shell-guard",
+    "no-path-guard",
+    "strict-exit",
+    "config",
+    "no-config",
+    "webhook",
+    "webhook-format",
+    "webhook-secret",
+    "webhook-secret-env",
+    "daemon",
+    "daemon-token",
+    "prompt-timeout",
+    "audit-log",
+    "quiet",
+  ]),
+  daemon: new Set([
+    "port",
+    "host",
+    "route",
+    "routes-file",
+    "mode",
+    "config",
+    "no-config",
+    "webhook",
+    "webhook-format",
+    "webhook-secret",
+    "webhook-secret-env",
+    "no-notify",
+    "audit-log",
+    "quiet",
+  ]),
+  service: new Set([
+    "port",
+    "host",
+    "routes-file",
+    "audit-log",
+    "webhook",
+    "webhook-format",
+    "webhook-secret-env",
+    "dry-run",
+    "no-redact",
+    "json",
+    "out",
+  ]),
+  lock: new Set([
+    "live",
+    "no-live",
+    "sign",
+    "key",
+    "out",
+    "lockfile",
+    "timeout",
+    "settle",
+    "allow-domain",
+    "json",
+    "no-redact",
+    "fail-on",
+  ]),
+  verify: new Set([
+    "live",
+    "no-live",
+    "public-key",
+    "require-signature",
+    "lockfile",
+    "out",
+    "timeout",
+    "settle",
+    "json",
+    "sarif",
+    "html",
+    "no-redact",
+  ]),
+  init: new Set([
+    "global",
+    "hooks",
+    "hook-clients",
+    "proxy-remote",
+    "isolate",
+    "all-guards",
+    "routes-file",
+    "hook-only",
+    "wrap-only",
+    "dry-run",
+    "with-baseline",
+    "update-baseline",
+    "mode",
+    "launcher",
+    "fail-on",
+    "no-redact",
+    "json",
+    "out",
+  ]),
+  unwrap: new Set(["global", "keep-hook", "routes-file", "dry-run", "no-redact", "json", "out"]),
+  doctor: new Set(["routes-file", "no-redact", "json", "out"]),
+};
+
+const COMMAND_EXAMPLES: Record<CliCommand, { usage: string; section: string; examples: string[] }> = {
+  scan: {
+    usage: "canarywire scan [path] [options]",
+    section: "SCAN OPTIONS",
+    examples: [
+      "canarywire scan . --fail-on high",
+      "canarywire scan . --sarif -o canarywire.sarif",
+      "canarywire scan --wall-of-shame --limit 100 --json",
+    ],
+  },
+  trap: {
+    usage: "canarywire trap [--demo | -- <cmd...>]",
+    section: "TRAP OPTIONS",
+    examples: [
+      "canarywire trap --demo --probe-tools",
+      "canarywire trap --isolate --probe-tools -- npx -y some-untrusted-mcp",
+      "canarywire trap --demo --sarif -o trap.sarif",
+    ],
+  },
+  wrap: {
+    usage: "canarywire wrap [options] -- <cmd...>",
+    section: "WRAP OPTIONS",
+    examples: [
+      "canarywire wrap --mode sanitize --isolate -- npx -y @modelcontextprotocol/server-filesystem .",
+      "canarywire wrap --mode prompt --deny-tool \"delete_*\" -- node server.js",
+      "canarywire wrap -f ./canarywire.lock.json --allow-domain api.github.com -- npx -y server-github",
+    ],
+  },
+  proxy: {
+    usage: "canarywire proxy [options] <url>",
+    section: "PROXY OPTIONS",
+    examples: [
+      "canarywire proxy https://mcp.example.com/mcp --port 8787 --mode sanitize",
+      "canarywire proxy https://mcp.example.com/sse --header \"Authorization: Bearer $MCP_TOKEN\" --dlp redact",
+    ],
+  },
+  hook: {
+    usage: "canarywire hook [options]  (reads hook JSON payload from stdin)",
+    section: "HOOK OPTIONS",
+    examples: [
+      "canarywire hook --client claude --mode block",
+      "canarywire hook --client auto --mode prompt --audit-log ./hook-events.jsonl",
+    ],
+  },
+  daemon: {
+    usage: "canarywire daemon [options]",
+    section: "DAEMON & SERVICE OPTIONS",
+    examples: [
+      "canarywire daemon --port 8788",
+      "canarywire daemon --route github=https://mcp.github.example/mcp --mode prompt",
+    ],
+  },
+  service: {
+    usage: "canarywire service <install|uninstall|status> [options]",
+    section: "DAEMON & SERVICE OPTIONS",
+    examples: [
+      "canarywire service install --dry-run",
+      "canarywire service install",
+      "canarywire service status --json",
+    ],
+  },
+  lock: {
+    usage: "canarywire lock [path] [options]",
+    section: "LOCK / VERIFY OPTIONS",
+    examples: [
+      "canarywire lock . --live --sign",
+      "canarywire lock ./skills -f ./canarywire.lock.json --json",
+    ],
+  },
+  verify: {
+    usage: "canarywire verify [path] [options]",
+    section: "LOCK / VERIFY OPTIONS",
+    examples: [
+      "canarywire verify . --public-key ./ci-signing.pub.pem --require-signature",
+      "canarywire verify . -f ./canarywire.lock.json --sarif -o verify.sarif",
+    ],
+  },
+  init: {
+    usage: "canarywire init [path] [options]",
+    section: "INIT / UNWRAP / DOCTOR OPTIONS",
+    examples: [
+      "canarywire init --dry-run",
+      "canarywire init --all-guards --hook-clients all --mode prompt",
+      "canarywire init --with-baseline --json",
+    ],
+  },
+  unwrap: {
+    usage: "canarywire unwrap [path] [options]",
+    section: "INIT / UNWRAP / DOCTOR OPTIONS",
+    examples: [
+      "canarywire unwrap --dry-run",
+      "canarywire unwrap --keep-hook",
+    ],
+  },
+  doctor: {
+    usage: "canarywire doctor [options]",
+    section: "INIT / UNWRAP / DOCTOR OPTIONS",
+    examples: [
+      "canarywire doctor",
+      "canarywire doctor --json",
+    ],
+  },
+};
+
+function extractHelpSection(sectionHeader: string): string {
+  const lines = HELP.split("\n");
+  const startIdx = lines.findIndex((l) => l.trim() === sectionHeader);
+  if (startIdx < 0) return "";
+  const collected: string[] = [lines[startIdx]!];
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^[A-Z][A-Z0-9 /&_-]+OPTIONS$/.test(line.trim())) break;
+    collected.push(line);
+  }
+  return collected.join("\n").trimEnd();
+}
+
+function renderCommandHelp(cmd: CliCommand): string {
+  const meta = COMMAND_EXAMPLES[cmd];
+  const sectionBlock = extractHelpSection(meta.section);
+  const commonBlock = extractHelpSection("COMMON OPTIONS");
+  const examplesBlock = meta.examples.map((ex) => `  ${ex}`).join("\n");
+  return [
+    `canarywire ${packageVersion()} — ${cmd}`,
+    "",
+    "USAGE",
+    `  ${meta.usage}`,
+    "",
+    sectionBlock,
+    "",
+    commonBlock,
+    "",
+    "EXAMPLES",
+    examplesBlock,
+  ].join("\n");
+}
+
+function isCliCommand(cmd: string | undefined): cmd is CliCommand {
+  return Boolean(cmd && Object.prototype.hasOwnProperty.call(COMMAND_ALLOWED_FLAGS, cmd));
+}
 
 function parseHookClientsFlag(raw: string | undefined): HookConcreteClient[] | "all" | undefined {
   if (!raw) return undefined;
@@ -355,6 +736,7 @@ async function main(argv: string[]): Promise<number> {
     parsed = parseArgs({
       args: ownArgv,
       allowPositionals: true,
+      tokens: true,
       options: {
         demo: { type: "boolean" },
         json: { type: "boolean" },
@@ -383,7 +765,6 @@ async function main(argv: string[]): Promise<number> {
         mode: { type: "string" },
         dlp: { type: "string" },
         "dlp-pattern": { type: "string", multiple: true },
-        taint: { type: "boolean" },
         "no-taint": { type: "boolean" },
         daemon: { type: "string" },
         "daemon-token": { type: "string" },
@@ -435,38 +816,43 @@ async function main(argv: string[]): Promise<number> {
       },
     });
   } catch (e) {
-    process.stderr.write(`${(e as Error).message}\n\n${HELP}\n`);
+    const maybeCmd = ownArgv.find((a) => !a.startsWith("-"));
+    const helpBlock = isCliCommand(maybeCmd) ? renderCommandHelp(maybeCmd) : HELP;
+    process.stderr.write(`${(e as Error).message}\n\n${helpBlock}\n`);
     return 64;
   }
 
-  const { values, positionals } = parsed;
+  const { values, positionals, tokens } = parsed;
   const command = positionals[0];
 
   if (values.version) {
     process.stdout.write(packageVersion() + "\n");
     return 0;
   }
-  if (values.help || !command) {
+  if (!command) {
     process.stdout.write(HELP + "\n");
-    return command || values.help ? 0 : 64;
+    return values.help ? 0 : 64;
   }
 
-  if (
-    command !== "scan" &&
-    command !== "trap" &&
-    command !== "wrap" &&
-    command !== "proxy" &&
-    command !== "hook" &&
-    command !== "daemon" &&
-    command !== "service" &&
-    command !== "lock" &&
-    command !== "verify" &&
-    command !== "init" &&
-    command !== "unwrap" &&
-    command !== "doctor"
-  ) {
+  if (!isCliCommand(command)) {
     process.stderr.write(`Unknown command: ${command}\n\n${HELP}\n`);
     return 64;
+  }
+
+  if (values.help) {
+    process.stdout.write(renderCommandHelp(command) + "\n");
+    return 0;
+  }
+
+  const allowedFlags = COMMAND_ALLOWED_FLAGS[command];
+  for (const tok of tokens) {
+    if (tok.kind !== "option") continue;
+    if (!COMMON_FLAGS.has(tok.name) && !allowedFlags.has(tok.name)) {
+      process.stderr.write(
+        `canarywire ${command}: unsupported option '${tok.rawName}' for '${command}'. Run 'canarywire ${command} --help' for valid options.\n`,
+      );
+      return 64;
+    }
   }
 
   const failOn = values["fail-on"];
@@ -874,6 +1260,11 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write("--port must be an integer between 0 and 65535\n");
       return 64;
     }
+    const daemonModeRaw = values.mode ?? "block";
+    if (!WRAP_MODES.has(daemonModeRaw)) {
+      process.stderr.write("--mode must be one of: block, sanitize, audit, prompt\n");
+      return 64;
+    }
     const cliRoutes: ProxyRouteRecord[] = [];
     let cliWebhooks: WebhookEndpointSpec[];
     try {
@@ -881,7 +1272,7 @@ async function main(argv: string[]): Promise<number> {
         const parsedRoute = parseRouteFlag(rawRoute);
         cliRoutes.push({
           ...parsedRoute,
-          mode: (values.mode as WrapMode | undefined) ?? "block",
+          mode: daemonModeRaw as WrapMode,
           createdAt: new Date().toISOString(),
         });
       }
@@ -925,6 +1316,15 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write("--port must be an integer between 0 and 65535\n");
       return 64;
     }
+    let webhookFormat: WebhookFormat | undefined;
+    if (values["webhook-format"] !== undefined) {
+      const fmt = values["webhook-format"].toLowerCase();
+      if (!WEBHOOK_FORMATS.has(fmt)) {
+        process.stderr.write("--webhook-format must be one of: auto, slack, discord, feishu, generic\n");
+        return 64;
+      }
+      webhookFormat = fmt as WebhookFormat;
+    }
     try {
       if (values.webhook) {
         buildCliWebhookSpecs({
@@ -940,6 +1340,7 @@ async function main(argv: string[]): Promise<number> {
         routesPath: values["routes-file"],
         auditLogPath: values["audit-log"],
         webhookUrls: values.webhook,
+        webhookFormat,
         webhookSecretEnv: values["webhook-secret-env"],
         dryRun: Boolean(values["dry-run"]),
         redact: !values["no-redact"],

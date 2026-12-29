@@ -411,8 +411,12 @@ describe("CanaryWire VS Code / Cursor / Windsurf / Antigravity Live Shield Exten
       stdio: "pipe",
     });
 
+    const extPkg = JSON.parse(readFileSync(resolve("packages/vscode-shield/package.json"), "utf8")) as {
+      name: string;
+      version: string;
+    };
     const bundlePath = resolve("packages/vscode-shield/out/extension.js");
-    const vsixPath = resolve("packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix");
+    const vsixPath = resolve(`packages/vscode-shield/${extPkg.name}-${extPkg.version}.vsix`);
     expect(existsSync(bundlePath)).toBe(true);
     expect(existsSync(vsixPath)).toBe(true);
 

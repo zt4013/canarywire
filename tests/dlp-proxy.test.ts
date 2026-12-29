@@ -4,8 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { startMcpProxy } from "../src/commands/proxy";
 import type { McpProxyServer } from "../src/commands/proxy";
 import { redactArgumentsForDlp, scanArgumentsForDlp } from "../src/core/dlp";
@@ -623,12 +622,6 @@ describe("canarywire proxy — Streamable HTTP & Legacy SSE firewall", () => {
 
 describe("CLI validation for `canarywire proxy` and `--dlp` flags", () => {
   const cliPath = resolve(process.cwd(), "dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliPath)) {
-      await tsupBuild({ silent: true });
-    }
-  });
 
   it("validates proxy & DLP CLI flags cleanly and documents them in --help", () => {
     const help = spawnSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });

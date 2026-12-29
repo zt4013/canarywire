@@ -4,8 +4,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { runLock } from "../src/commands/lock";
 import { runVerify } from "../src/commands/verify";
 import { loadLockedToolsForWrap } from "../src/commands/wrap";
@@ -416,12 +415,6 @@ describe("schemaVersion 2 live prompts/list & resources/list rug-pull locking", 
 
 describe("built CLI lock --sign & verify --public-key subprocess E2E", () => {
   const cliDist = resolve("dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliDist)) {
-      await tsupBuild({ silent: true });
-    }
-  });
 
   it("signs lockfile via CLI, verifies with --public-key (exit 0), and fails on tamper or attacker re-sign (exit 2)", () => {
     const dir = makeTempDir("cw-cli-sign-");

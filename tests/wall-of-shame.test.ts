@@ -263,9 +263,7 @@ describe("wall-of-shame command", () => {
     );
 
     const cliPath = resolve("dist/cli.js");
-    if (!existsSync(cliPath)) {
-      execFileSync(process.execPath, [resolve("node_modules/tsup/dist/cli-default.js")]);
-    }
+    expect(existsSync(cliPath)).toBe(true);
 
     const out = execFileSync(process.execPath, [cliPath, "scan", "--wall-of-shame", "--json"], {
       cwd: repo,

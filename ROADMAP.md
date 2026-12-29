@@ -14,7 +14,7 @@
 - **Zero-Telemetry-by-Default Alert Dispatcher (`src/sandbox/webhook.ts`)**: strictly disabled unless `--webhook <https-url>` or `alerts.webhooks` is explicitly configured; enforces HTTPS on remote endpoints, applies secondary secret & `$HOME` scrubbing, auto-formats Slack Block Kit / Discord Embeds / Feishu Cards / Generic SIEM JSON, signs payloads with `X-CanaryWire-Signature` (`HMAC-SHA256`), and enforces 60s deduplication + rate limiting.
 
 ### Phase 2.2D — Universal IDE Status-Bar Shield Extension (`packages/vscode-shield`) — ✅ Implemented
-- **Zero-Dependency ~12 KB `.vsix` Extension (`packages/vscode-shield/`, `scripts/build-vscode.mjs`)**: auto-discovers `~/.canarywire/daemon.json` (`0600`), streams real-time session taint & security events over `127.0.0.1:8788/api/stream` (`X-CanaryWire-Token`), renders live `CLEAN` / `TAINTED` / `APPROVALS` status-bar badges across **VS Code, Cursor, Windsurf, and Antigravity IDE**, and resolves `--mode prompt` pauses (`Allow Once`, `Allow Tool (Session)`, `Deny`) natively inside the editor.
+- **Zero-Dependency `34.0 KB` `.vsix` Extension (`packages/vscode-shield/`, `scripts/build-vscode.mjs`)**: auto-discovers `~/.canarywire/daemon.json` (`0600`), streams real-time session taint & security events over `127.0.0.1:8788/api/stream` (`X-CanaryWire-Token`), renders live `CLEAN` / `TAINTED` / `APPROVALS` status-bar badges across **VS Code, Cursor, Windsurf, and Antigravity IDE**, and resolves `--mode prompt` pauses (`Allow Once`, `Allow Tool (Session)`, `Deny`) natively inside the editor.
 
 ---
 
@@ -63,7 +63,7 @@
   - Discover configured `stdio` MCP servers across all 8 supported AI clients and optionally wrap them transparently with `canarywire wrap` (always creating a safe `.canarywire.bak` backup first, idempotent so already-wrapped entries are never double-wrapped).
   - Install a non-destructive Git `pre-commit` hook (`canarywire verify` + `canarywire scan --fail-on high`) with fenced markers so existing user hooks are preserved and cleanly removable.
   - Optionally scaffold `.canarywirerc.json` and `canarywire.baseline.json` so legacy repos adopt CanaryWire with zero Day-1 alert fatigue.
-  - Support `--dry-run`, `--yes`, `--hook-only`, `--wrap-only`, `--baseline`, `--mode <block|sanitize|audit>`, and `--json`.
+  - Support `--dry-run`, `--hook-only`, `--wrap-only`, `--with-baseline`, `--mode <block|sanitize|audit|prompt>`, and `--json`.
 - **`canarywire unwrap`**:
   - Safely strip `canarywire wrap` wrappers from AI client MCP configs (restoring original `command` and `args` cleanly, or restoring from `.bak`) and optionally remove CanaryWire's fenced block from `.git/hooks/pre-commit`.
 - **`canarywire doctor`**:
@@ -76,9 +76,9 @@
 
 ### 3. `v1.0.0` Stability Contract & Open-Source Polish — ✅ Implemented
 - Freeze SemVer stability guarantees for CLI commands, flags, exit codes (`0`, `1`, `2`, `64`), `canarywire.lock.json` (`schemaVersion: 1`), `.canarywirerc.json`, `canarywire.baseline.json`, and JSON report schemas.
-- Add full `CHANGELOG.md` (`v0.1.0` → `v1.0.0`) and `SECURITY.md` (responsible disclosure policy).
+- Add full `CHANGELOG.md` (`v0.2.0` → `v2.2.0`) and `SECURITY.md` (responsible disclosure policy).
 
-### 4. Release-Grade Distribution — ✅ Ready for Tag `v1.0.0`
+### 4. Release-Grade Distribution — ✅ Implemented
 - Automated five-target SEA binary builds (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) with `doctor --json` + `init --dry-run --json` smoke checks, `SHA256SUMS.txt`, and `Formula/canarywire.rb`.
 - Provide verified install instructions (checksum-enforced, never blind `curl | sh`).
 

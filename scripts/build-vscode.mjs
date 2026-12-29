@@ -5,17 +5,18 @@
  *
  * Produces:
  *   - packages/vscode-shield/out/extension.js
- *   - packages/vscode-shield/canarywire-vscode-shield-<version>.vsix (~12 KB)
+ *   - packages/vscode-shield/canarywire-vscode-shield-<version>.vsix (~34.0 KB)
  *
  * Compatible out of the box with VS Code, Cursor, Windsurf, and Antigravity IDE
  * without pulling `@vscode/vsce` or extra npm dependencies into the repository.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-const root = resolve(".");
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const extDir = join(root, "packages", "vscode-shield");
 const outDir = join(extDir, "out");
 const pkg = JSON.parse(readFileSync(join(extDir, "package.json"), "utf8"));

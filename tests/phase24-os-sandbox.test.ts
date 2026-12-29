@@ -3,8 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { build as tsupBuild } from "tsup";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { runDoctor } from "../src/commands/init";
 import { runLock } from "../src/commands/lock";
 import { runTrap } from "../src/commands/trap";
@@ -293,12 +292,6 @@ rl.on("line", (line) => {
 
 describe("CLI validation for `--os-sandbox` and `--isolate`", () => {
   const cliPath = resolve(process.cwd(), "dist", "cli.js");
-
-  beforeAll(async () => {
-    if (!existsSync(cliPath)) {
-      await tsupBuild({ silent: true });
-    }
-  });
 
   it("documents --os-sandbox / --isolate, rejects invalid modes, and includes os-sandbox in doctor --json", () => {
     const help = spawnSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
