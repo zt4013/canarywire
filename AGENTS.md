@@ -4,8 +4,7 @@
 
 - **Runtime**: Node.js `>=20` (`.nvmrc` pins `22`).
 - **Targeted test**: `npx vitest run tests/<name>.test.ts` — `tests/global-setup.ts` automatically rebuilds `dist/cli.js` whenever `src/**`, `package.json`, or `tsup.config.ts` is newer than `dist/cli.js`.
-- **Full pre-push gate**: `npm run check` (runs `typecheck`, `build`, `build:vscode`, and `test`), followed by the self-dogfood scan gate:
-  `node dist/cli.js scan . --fail-on low --ascii`
+- **Full pre-push gate**: `npm run check` (runs `typecheck`, `build`, `build:vscode`, `test`, and the self-dogfood scan gate `node dist/cli.js scan . --fail-on low --ascii`).
 - **Zero-finding dogfood invariant**: `canarywire scan . --fail-on low` scans this repository (including `AGENTS.md`, `README.md`, and `fixtures/`) and must always score `A+ (100/100)` with `0` findings. In tests, construct synthetic vendor tokens or invisible Unicode payloads programmatically (e.g., joined segments or `toTagChars(...)`) rather than embedding raw literals.
 
 ## Hard Architectural Invariants

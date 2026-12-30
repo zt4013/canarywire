@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -123,7 +123,15 @@ function defaultBackgroundSpawner(cmd: string, args: string[], logPath: string):
     });
     child.unref();
     return child.pid;
-  } catch {
+  } catch (err) {
+    try {
+      appendFileSync(logPath, `[canarywire service] Failed to spawn daemon: ${(err as Error).message}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+    } catch {
+      /* ignore */
+    }
     return undefined;
   } finally {
     if (logFd !== undefined) {
@@ -472,6 +480,9 @@ export function runService(opts: ServiceOptions): ServiceReport {
         ? `${detail} Background daemon (PID ${spawnedPid}) exited during startup; inspect ${shownLogPath}.`
         : `Background daemon (PID ${spawnedPid}) exited during startup; inspect ${shownLogPath}.`;
     }
+    const installed = dryRun
+      ? inspectServiceStatus({ home, platform, daemonStatePath: statePath, execRunner: runner }).installed
+      : true;
     const pid = desc?.pid ?? (spawnedAlive ? spawnedPid : undefined);
     const running = dryRun ? Boolean(desc) : Boolean(desc || spawnedAlive);
 
@@ -483,7 +494,7 @@ export function runService(opts: ServiceOptions): ServiceReport {
       dryRun,
       platform,
       backend,
-      installed: true,
+      installed,
       running,
       ...(pid !== undefined ? { pid } : {}),
       ...(desc?.url ? { daemonUrl: desc.url } : {}),

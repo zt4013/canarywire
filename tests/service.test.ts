@@ -170,6 +170,7 @@ describe("Zero-Sudo User-Space Background Service Manager (`canarywire service`,
       },
     });
     expect(dry.dryRun).toBe(true);
+    expect(dry.installed).toBe(false);
     expect(regStore.size).toBe(0);
     expect(spawnedCount).toBe(0);
 
