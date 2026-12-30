@@ -20,6 +20,12 @@
 
 <br />
 
+![CanaryWire v2.2.0 IDE Live Shield & .gitignore zero-FP CI gate demo](docs/live-shield-v220-demo.gif)
+
+<sub>▲ **CanaryWire v2.2.0**: `.gitignore`-aware A+ self-scan CI gate & native IDE Live Shield `--mode prompt` interception</sub>
+
+<br />
+
 ![CanaryWire trap --demo catching silent exfiltration red-handed](docs/trap-demo.gif)
 
 </div>
@@ -348,7 +354,7 @@ Exit codes: `0` clean · `1` runtime error · `2` `--fail-on` threshold or `veri
 
 ## Responsible Use & Compliance
 
-CanaryWire is a **defensive security auditing utility**. Only inspect configurations, plugins, and systems you own or are explicitly authorized to test. CanaryWire operates strictly offline with zero telemetry and never transmits user files, credentials, or scan results over the network.
+CanaryWire is a **defensive security auditing utility**. Only inspect configurations, plugins, and systems you own or are explicitly authorized to test. CanaryWire operates strictly offline by default with zero telemetry and never transmits user files, credentials, or scan results over the network unless you explicitly opt into remote features (`--upstream`, `--route`, `--webhook`, or `lock --live` / `verify --live`).
 
 ## License
 
