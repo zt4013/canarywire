@@ -214,4 +214,53 @@ describe("Zero-Sudo User-Space Background Service Manager (`canarywire service`,
     expect(st.running).toBe(true);
     expect(st.daemonUrl).toBe("http://127.0.0.1:8788");
   });
+
+  it("captures background daemon stderr to daemon.log and flags dead-on-arrival daemon spawns", async () => {
+    const fakeHome = makeTempDir();
+    const statePath = join(fakeHome, ".canarywire", "daemon.json");
+    const crashScript = join(fakeHome, "crash-daemon.mjs");
+    writeFileSync(
+      crashScript,
+      'process.stderr.write("EADDRINUSE: port 8788 already bound\\n"); process.exit(1);\n',
+      "utf8",
+    );
+
+    // 1. Verify pidChecker flags an immediately exited background daemon cleanly
+    const deadRes = runService({
+      action: "install",
+      platform: "linux",
+      home: fakeHome,
+      execPath: process.execPath,
+      cliScriptPath: crashScript,
+      daemonStatePath: statePath,
+      execRunner: () => ({ ok: false, stdout: "", stderr: "no user bus" }),
+      spawner: () => 55443,
+      pidChecker: () => false,
+    });
+    expect(deadRes.installed).toBe(true);
+    expect(deadRes.running).toBe(false);
+    expect(deadRes.detail).toContain("exited during startup");
+
+    // 2. Verify real defaultBackgroundSpawner writes child stderr into ~/.canarywire/logs/daemon.log
+    runService({
+      action: "install",
+      platform: "linux",
+      home: fakeHome,
+      execPath: process.execPath,
+      cliScriptPath: crashScript,
+      daemonStatePath: statePath,
+      execRunner: () => ({ ok: false, stdout: "", stderr: "no user bus" }),
+    });
+    const logFile = join(fakeHome, ".canarywire", "logs", "daemon.log");
+    const deadline = Date.now() + 3000;
+    let logText = "";
+    while (Date.now() < deadline) {
+      if (existsSync(logFile)) {
+        logText = readFileSync(logFile, "utf8");
+        if (logText.includes("EADDRINUSE")) break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(logText).toContain("EADDRINUSE: port 8788 already bound");
+  });
 });

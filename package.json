@@ -31,9 +31,9 @@
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:unit": "vitest run --exclude tests/scan.integration.test.ts --exclude tests/vscode-shield.test.ts",
-    "test:integration": "vitest run tests/scan.integration.test.ts tests/vscode-shield.test.ts",
-    "check": "npm run typecheck && npm run build && npm run build:vscode && npm run test",
+    "test:unit": "vitest run tests/unicode.test.ts tests/secrets-injection.test.ts tests/rules-parsers-scoring.test.ts tests/path-guard.test.ts tests/service.test.ts tests/webhook.test.ts tests/phase21a-taint-split-store.test.ts tests/phase21b-hook-shell.test.ts",
+    "test:integration": "vitest run tests/cli-ergonomics.test.ts tests/scan.integration.test.ts tests/vscode-shield.test.ts tests/init-doctor.test.ts tests/lock-verify.test.ts tests/wrap.test.ts tests/dlp-proxy.test.ts tests/trap.test.ts",
+    "check": "npm run typecheck && npm run build && npm run build:vscode && npm run test && node dist/cli.js scan . --fail-on low --ascii",
     "scan": "npm run --silent build && node dist/cli.js scan",
     "demo": "npm run --silent build && node dist/cli.js scan --demo",
     "prepublishOnly": "npm run check"

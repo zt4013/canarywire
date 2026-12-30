@@ -34,6 +34,12 @@ export default function setup(): void {
 
   if (distMtime === 0 || srcNewest > distMtime) {
     const tsupCli = join(root, "node_modules", "tsup", "dist", "cli-default.js");
-    execFileSync(process.execPath, [tsupCli], { cwd: root, stdio: "pipe" });
+    try {
+      execFileSync(process.execPath, [tsupCli], { cwd: root, stdio: "pipe" });
+    } catch (err) {
+      const stderr = (err as { stderr?: Buffer | string }).stderr;
+      const detail = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : (stderr ?? "");
+      throw new Error(`Failed to build dist/cli.js in Vitest globalSetup:\n${detail || (err as Error).message}`);
+    }
   }
 }

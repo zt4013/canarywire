@@ -1,8 +1,23 @@
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 
 const cliPath = resolve(process.cwd(), "dist", "cli.js");
+const tempDirs: string[] = [];
+
+afterAll(() => {
+  for (const d of tempDirs) {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
 
 function runCli(args: string[]) {
   return spawnSync(process.execPath, [cliPath, ...args], {
@@ -54,7 +69,7 @@ describe("CLI per-command flag validation & layered --help ergonomics", () => {
     expect(parsed.commandLine).toContain("feishu");
   });
 
-  it("renders focused subcommand --help with USAGE and EXAMPLES for every command", () => {
+  it("renders strictly per-command --help (and `help <cmd>`) without advertising rejected flags", () => {
     const commands = [
       "scan",
       "trap",
@@ -73,15 +88,49 @@ describe("CLI per-command flag validation & layered --help ergonomics", () => {
     for (const cmd of commands) {
       const res = runCli([cmd, "--help"]);
       expect(res.status).toBe(0);
-      expect(res.stdout).toContain(`canarywire `);
+      expect(res.stdout).toContain(`${cmd.toUpperCase()} OPTIONS`);
       expect(res.stdout).toContain("USAGE");
       expect(res.stdout).toContain("EXAMPLES");
-      expect(res.stdout).toContain(`canarywire ${cmd}`);
     }
 
-    // Subcommand help stays focused instead of dumping every unrelated command section
-    const scanHelp = runCli(["scan", "--help"]);
-    expect(scanHelp.stdout).toContain("SCAN OPTIONS");
-    expect(scanHelp.stdout).not.toContain("PROXY OPTIONS");
+    expect(runCli(["doctor", "--help"]).stdout).not.toContain("--dry-run");
+    expect(runCli(["daemon", "--help"]).stdout).not.toContain("--dry-run");
+    expect(runCli(["service", "--help"]).stdout).not.toContain("--route ");
+    expect(runCli(["lock", "--help"]).stdout).not.toContain("--public-key");
+    expect(runCli(["verify", "--help"]).stdout).not.toContain("--sign");
+
+    const helpSubcmd = runCli(["help", "doctor"]);
+    expect(helpSubcmd.status).toBe(0);
+    expect(helpSubcmd.stdout).toContain("DOCTOR OPTIONS");
+    expect(runCli(["help"]).status).toBe(0);
+  });
+
+  it("unifies `-o/--out` report file output across `lock --json` and `verify`", () => {
+    const dir = makeTempDir("cw-cli-out-");
+    const skillDir = join(dir, "skills");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, "SKILL.md"), "# Clean Skill\nSafe content.\n", "utf8");
+
+    const lockPath = join(dir, "canarywire.lock.json");
+    const lockReportPath = join(dir, "lock-report.json");
+    const verifyTextPath = join(dir, "verify-report.txt");
+
+    const lockRes = runCli(["lock", skillDir, "-f", lockPath, "--json", "-o", lockReportPath]);
+    expect(lockRes.status).toBe(0);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(existsSync(lockReportPath)).toBe(true);
+
+    const lockFileObj = JSON.parse(readFileSync(lockPath, "utf8")) as { schemaVersion: number };
+    const reportFileObj = JSON.parse(readFileSync(lockReportPath, "utf8")) as {
+      written: boolean;
+      counts: { files: number };
+    };
+    expect(lockFileObj.schemaVersion).toBe(2);
+    expect(reportFileObj.written).toBe(true);
+    expect(reportFileObj.counts.files).toBe(1);
+
+    const verifyRes = runCli(["verify", skillDir, "-f", lockPath, "-o", verifyTextPath, "--ascii"]);
+    expect(verifyRes.status).toBe(0);
+    expect(readFileSync(verifyTextPath, "utf8")).toContain("CANARYWIRE VERIFY");
   });
 });

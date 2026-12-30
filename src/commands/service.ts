@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +59,7 @@ export interface ServiceOptions {
   uid?: number;
   execRunner?: ExecRunner;
   spawner?: BackgroundSpawner;
+  pidChecker?: (pid: number) => boolean;
 }
 
 export interface ServiceReport {
@@ -99,11 +100,24 @@ function defaultExecRunner(cmd: string, args: string[]): { ok: boolean; stdout: 
   }
 }
 
-function defaultBackgroundSpawner(cmd: string, args: string[]): number | undefined {
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function defaultBackgroundSpawner(cmd: string, args: string[], logPath: string): number | undefined {
+  let logFd: number | undefined;
+  try {
+    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
+    logFd = openSync(logPath, "a", 0o600);
     const child = spawn(cmd, args, {
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", logFd, logFd],
       windowsHide: true,
       shell: false,
     });
@@ -111,6 +125,14 @@ function defaultBackgroundSpawner(cmd: string, args: string[]): number | undefin
     return child.pid;
   } catch {
     return undefined;
+  } finally {
+    if (logFd !== undefined) {
+      try {
+        closeSync(logFd);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -443,8 +465,15 @@ export function runService(opts: ServiceOptions): ServiceReport {
     }
 
     const desc = readDaemonDescriptor(statePath);
-    const pid = desc?.pid ?? spawnedPid;
-    const running = dryRun ? Boolean(desc) : Boolean(desc || spawnedPid !== undefined);
+    const checkPid = opts.pidChecker ?? (opts.spawner ? () => true : isProcessAlive);
+    const spawnedAlive = spawnedPid !== undefined && checkPid(spawnedPid);
+    if (spawnedPid !== undefined && !desc && !spawnedAlive) {
+      detail = detail
+        ? `${detail} Background daemon (PID ${spawnedPid}) exited during startup; inspect ${shownLogPath}.`
+        : `Background daemon (PID ${spawnedPid}) exited during startup; inspect ${shownLogPath}.`;
+    }
+    const pid = desc?.pid ?? (spawnedAlive ? spawnedPid : undefined);
+    const running = dryRun ? Boolean(desc) : Boolean(desc || spawnedAlive);
 
     return {
       tool: "canarywire",

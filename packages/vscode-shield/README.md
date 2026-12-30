@@ -18,7 +18,7 @@
 Prebuilt `canarywire-vscode-shield-2.2.0.vsix` (`34.0 KB`) is attached to [GitHub Releases](https://github.com/zt4013/canarywire/releases/latest), or build locally from the repository root:
 
 ```bash
-npm install
+npm ci
 npm run build:vscode
 ```
 

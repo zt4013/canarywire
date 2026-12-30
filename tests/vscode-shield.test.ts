@@ -455,8 +455,8 @@ describe("CanaryWire VS Code / Cursor / Windsurf / Antigravity Live Shield Exten
       icon: string;
       publisher: string;
     };
-    expect(parsedPkg.name).toBe("canarywire-vscode-shield");
-    expect(parsedPkg.version).toBe("2.2.0");
+    expect(parsedPkg.name).toBe(extPkg.name);
+    expect(parsedPkg.version).toBe(extPkg.version);
     expect(parsedPkg.icon).toBe("icon.png");
     expect(parsedPkg.publisher).toBe("zt4013");
   });

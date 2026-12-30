@@ -186,65 +186,100 @@ HOOK OPTIONS
   --audit-log <file>     Append structured NDJSON runtime security events to a file
   --quiet                Suppress stderr alert banners
 
-DAEMON & SERVICE OPTIONS
+DAEMON OPTIONS
   --port <n>             Local dashboard & IPC port (default: 8788)
   --host <addr>          Local bind address (default: 127.0.0.1)
-  --route <slug=url>     In \`daemon\`, mount a remote MCP server at /mcp/<slug> (repeatable)
+  --route <slug=url>     Mount a remote MCP server at /mcp/<slug> (repeatable)
   --routes-file <file>   Custom routes registry JSON (default: ~/.canarywire/routes.json)
-  --mode <mode>          In \`daemon\`, default mode for --route entries: block | sanitize | audit | prompt
-  -c, --config <file>    In \`daemon\`, path to .canarywirerc.json runtime capability & webhook policy
-  --no-config            In \`daemon\`, ignore auto-discovered .canarywirerc.json
+  --mode <mode>          Default mode for --route entries: block | sanitize | audit | prompt
+  -c, --config <file>    Path to .canarywirerc.json runtime capability & webhook policy
+  --no-config            Ignore auto-discovered .canarywirerc.json
   --webhook <https-url>  Opt-in redacted alert webhook URL (repeatable; zero telemetry if omitted)
   --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
   --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
-  --webhook-secret <sec> In \`daemon\`, direct HMAC-SHA256 webhook secret (prefer --webhook-secret-env)
-  --no-notify            In \`daemon\`, disable native desktop notifications on --mode prompt
+  --webhook-secret <sec> Direct HMAC-SHA256 webhook secret (prefer --webhook-secret-env)
+  --no-notify            Disable native desktop notifications on --mode prompt
   --audit-log <file>     Append all aggregated NDJSON events to a file
-  --quiet                In \`daemon\`, suppress stderr startup/prompt banners
-  --dry-run              In \`service\`, preview autostart definition changes without writing
-  --json                 In \`service\`, output machine-readable JSON status/install report
-  -o, --out <file>       In \`service --json\`, write JSON report to a file
-  --no-redact            In \`service\`, show unredacted paths in status output
+  --quiet                Suppress stderr startup/prompt banners
 
-LOCK / VERIFY OPTIONS
-  [path]                 Lock/verify a specific skill or project directory
-  --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock/verify tools/prompts/resources
-  --sign                 In \`lock\`, sign canarywire.lock.json with local Ed25519 private key
-  --key <file>           In \`lock --sign\`, Ed25519 private key PEM path (default: ~/.canarywire/signing-key.pem)
-  --public-key <file>    In \`verify\`, trusted Ed25519 public key PEM path (enforces signature check)
-  --require-signature    In \`verify\`, fail with exit code 2 if lockfile is unsigned
-  -f, --lockfile <file>  Lockfile path to write in \`lock\` or verify against in \`verify\` (default: ./canarywire.lock.json)
-  -o, --out <file>       In \`lock\`, alias for output lockfile path; in \`verify\`, report file (--html/--sarif/--json)
+SERVICE OPTIONS
+  <install|uninstall|status>  Manage zero-sudo user-space autostart for canarywire daemon
+  --port <n>             Daemon port persisted in autostart definition (default: 8788)
+  --host <addr>          Daemon bind address persisted in autostart definition (default: 127.0.0.1)
+  --routes-file <file>   Custom routes registry JSON passed to daemon
+  --audit-log <file>     Append daemon NDJSON audit events to a file
+  --webhook <https-url>  Opt-in redacted alert webhook URL passed to daemon (repeatable)
+  --webhook-format <f>   Webhook payload format: auto | slack | discord | feishu | generic
+  --webhook-secret-env <V>  Env var holding HMAC-SHA256 signing secret for X-CanaryWire-Signature
+  --dry-run              Preview autostart definition changes without writing or spawning
+  --no-redact            Show unredacted paths in status output
+  --json                 Machine-readable JSON status/install report
+  -o, --out <file>       With --json, write JSON report to a file
+
+LOCK OPTIONS
+  [path]                 Lock a specific skill or project directory
+  --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock tools/prompts/resources
+  --sign                 Sign canarywire.lock.json with local Ed25519 private key
+  --key <file>           Ed25519 private key PEM path for \`lock --sign\` (default: ~/.canarywire/signing-key.pem)
+  -f, --lockfile <file>  Output lockfile path (default: ./canarywire.lock.json)
+  -o, --out <file>       Output lockfile path (or report file when --json is passed)
   --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
   --settle <ms>          Live probe settle window in ms (default: 120)
-  --allow-domain <host>  In \`lock\`, allowlisted outbound domain stored in lockfile
-  --fail-on <sev>        In \`lock\`, exit with code 2 if probe warnings meet/exceed severity
-  --json                 Machine-readable JSON output
-  --sarif                In \`verify\`, SARIF 2.1.0 JSON report (stdout, or pass -o <file>)
-  --html                 In \`verify\`, standalone dark-theme HTML report (stdout, or pass -o <file>)
-  --no-redact            Store/compare unredacted paths
+  --allow-domain <host>  Allowlisted outbound domain stored in lockfile
+  --fail-on <sev>        Exit with code 2 if probe warnings meet/exceed severity
+  --json                 Machine-readable JSON lock summary (stdout, or pass -o <file>)
+  --no-redact            Store unredacted paths
 
-INIT / UNWRAP / DOCTOR OPTIONS
+VERIFY OPTIONS
+  [path]                 Verify a specific skill or project directory
+  --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to verify tools/prompts/resources
+  --public-key <file>    Trusted Ed25519 public key PEM path (enforces signature check)
+  --require-signature    Fail with exit code 2 if lockfile is unsigned
+  -f, --lockfile <file>  Lockfile path to verify against (default: ./canarywire.lock.json)
+  -o, --out <file>       Write verification report (--sarif, --html, --json, or text) to a file
+  --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
+  --settle <ms>          Live probe settle window in ms (default: 120)
+  --json                 Machine-readable JSON report (stdout, or pass -o <file>)
+  --sarif                SARIF 2.1.0 JSON report (stdout, or pass -o <file>)
+  --html                 Standalone dark-theme HTML report (stdout, or pass -o <file>)
+  --no-redact            Compare unredacted paths
+
+INIT OPTIONS
   [path]                 Target project directory or MCP config file (default: current directory)
-  --global               In \`init\`/\`unwrap\`, include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
-  --hooks                In \`init\`, install native agent hooks (\`canarywire hook\`)
-  --hook-clients <list>  In \`init\`, target hook clients: claude,cursor,gemini,windsurf,antigravity or \`all\`
-  --proxy-remote         In \`init\`, register remote HTTP/SSE MCP servers on daemon \`/mcp/<slug>\`
-  --isolate              In \`init\`, include \`--isolate\` OS-sandbox flag in wrapped stdio entries
-  --all-guards           In \`init\`, shorthand for \`--hooks --proxy-remote --isolate\`
+  --global               Include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
+  --hooks                Install native agent hooks (\`canarywire hook\`)
+  --hook-clients <list>  Target hook clients: claude,cursor,gemini,windsurf,antigravity or \`all\`
+  --proxy-remote         Register remote HTTP/SSE MCP servers on daemon \`/mcp/<slug>\`
+  --isolate              Include \`--isolate\` OS-sandbox flag in wrapped stdio entries
+  --all-guards           Shorthand for \`--hooks --proxy-remote --isolate\`
   --routes-file <file>   Custom daemon routes registry JSON (default: ~/.canarywire/routes.json)
-  --hook-only            In \`init\`, only install/update the Git pre-commit hook
-  --wrap-only            In \`init\`, only wrap stdio MCP server configs
-  --keep-hook            In \`unwrap\`, keep the Git pre-commit hook intact
-  --dry-run              In \`init\`/\`unwrap\`, preview planned changes without writing to disk
-  --mode <mode>          In \`init\`, wrap mode: block | sanitize | audit | prompt (default: block)
-  --launcher <bin>       In \`init\`, launcher written to MCP configs: canarywire | npx (default: canarywire)
-  --with-baseline        In \`init\`, create .canarywirerc.json + initial canarywire.baseline.json
-  --update-baseline      In \`init\`, alias for --with-baseline
-  --fail-on <sev>        In \`init\`, severity threshold written to pre-commit hook & .canarywirerc.json (default: high)
+  --hook-only            Only install/update the Git pre-commit hook
+  --wrap-only            Only wrap stdio MCP server configs
+  --dry-run              Preview planned config/hook changes without writing to disk
+  --mode <mode>          Wrap mode: block | sanitize | audit | prompt (default: block)
+  --launcher <bin>       Launcher written to MCP configs: canarywire | npx (default: canarywire)
+  --with-baseline        Create .canarywirerc.json + initial canarywire.baseline.json
+  --update-baseline      Alias for --with-baseline
+  --fail-on <sev>        Severity threshold written to pre-commit hook & .canarywirerc.json (default: high)
   --no-redact            Show full paths instead of ~
   --json                 Machine-readable JSON output
-  -o, --out <file>       With \`--json\`, write JSON report to a file
+  -o, --out <file>       With --json, write JSON report to a file
+
+UNWRAP OPTIONS
+  [path]                 Target project directory or MCP config file (default: current directory)
+  --global               Include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
+  --keep-hook            Keep the Git pre-commit hook intact
+  --routes-file <file>   Custom daemon routes registry JSON (default: ~/.canarywire/routes.json)
+  --dry-run              Preview planned unwrap changes without writing to disk
+  --no-redact            Show full paths instead of ~
+  --json                 Machine-readable JSON output
+  -o, --out <file>       With --json, write JSON report to a file
+
+DOCTOR OPTIONS
+  --routes-file <file>   Custom daemon routes registry JSON (default: ~/.canarywire/routes.json)
+  --no-redact            Show full paths instead of ~
+  --json                 Machine-readable JSON health report
+  -o, --out <file>       With --json, write JSON report to a file
 
 COMMON OPTIONS
   --ascii                Plain ASCII box drawing
@@ -513,7 +548,7 @@ const COMMAND_EXAMPLES: Record<CliCommand, { usage: string; section: string; exa
   },
   daemon: {
     usage: "canarywire daemon [options]",
-    section: "DAEMON & SERVICE OPTIONS",
+    section: "DAEMON OPTIONS",
     examples: [
       "canarywire daemon --port 8788",
       "canarywire daemon --route github=https://mcp.github.example/mcp --mode prompt",
@@ -521,7 +556,7 @@ const COMMAND_EXAMPLES: Record<CliCommand, { usage: string; section: string; exa
   },
   service: {
     usage: "canarywire service <install|uninstall|status> [options]",
-    section: "DAEMON & SERVICE OPTIONS",
+    section: "SERVICE OPTIONS",
     examples: [
       "canarywire service install --dry-run",
       "canarywire service install",
@@ -530,15 +565,15 @@ const COMMAND_EXAMPLES: Record<CliCommand, { usage: string; section: string; exa
   },
   lock: {
     usage: "canarywire lock [path] [options]",
-    section: "LOCK / VERIFY OPTIONS",
+    section: "LOCK OPTIONS",
     examples: [
       "canarywire lock . --live --sign",
-      "canarywire lock ./skills -f ./canarywire.lock.json --json",
+      "canarywire lock ./skills -f ./canarywire.lock.json --json -o lock-report.json",
     ],
   },
   verify: {
     usage: "canarywire verify [path] [options]",
-    section: "LOCK / VERIFY OPTIONS",
+    section: "VERIFY OPTIONS",
     examples: [
       "canarywire verify . --public-key ./ci-signing.pub.pem --require-signature",
       "canarywire verify . -f ./canarywire.lock.json --sarif -o verify.sarif",
@@ -546,7 +581,7 @@ const COMMAND_EXAMPLES: Record<CliCommand, { usage: string; section: string; exa
   },
   init: {
     usage: "canarywire init [path] [options]",
-    section: "INIT / UNWRAP / DOCTOR OPTIONS",
+    section: "INIT OPTIONS",
     examples: [
       "canarywire init --dry-run",
       "canarywire init --all-guards --hook-clients all --mode prompt",
@@ -555,7 +590,7 @@ const COMMAND_EXAMPLES: Record<CliCommand, { usage: string; section: string; exa
   },
   unwrap: {
     usage: "canarywire unwrap [path] [options]",
-    section: "INIT / UNWRAP / DOCTOR OPTIONS",
+    section: "UNWRAP OPTIONS",
     examples: [
       "canarywire unwrap --dry-run",
       "canarywire unwrap --keep-hook",
@@ -563,7 +598,7 @@ const COMMAND_EXAMPLES: Record<CliCommand, { usage: string; section: string; exa
   },
   doctor: {
     usage: "canarywire doctor [options]",
-    section: "INIT / UNWRAP / DOCTOR OPTIONS",
+    section: "DOCTOR OPTIONS",
     examples: [
       "canarywire doctor",
       "canarywire doctor --json",
@@ -832,6 +867,20 @@ async function main(argv: string[]): Promise<number> {
   if (!command) {
     process.stdout.write(HELP + "\n");
     return values.help ? 0 : 64;
+  }
+
+  if (command === "help") {
+    const helpTarget = positionals[1];
+    if (!helpTarget) {
+      process.stdout.write(HELP + "\n");
+      return 0;
+    }
+    if (isCliCommand(helpTarget)) {
+      process.stdout.write(renderCommandHelp(helpTarget) + "\n");
+      return 0;
+    }
+    process.stderr.write(`Unknown command: ${helpTarget}\n\n${HELP}\n`);
+    return 64;
   }
 
   if (!isCliCommand(command)) {
@@ -1435,9 +1484,10 @@ async function main(argv: string[]): Promise<number> {
     }
     const live = values["no-live"] ? false : Boolean(values.live);
     try {
+      const lockOutputPath = values.json ? values.lockfile : (values.lockfile ?? values.out);
       const result = await runLock({
         target,
-        outputPath: values.out ?? values.lockfile,
+        outputPath: lockOutputPath,
         live,
         sign: Boolean(values.sign),
         signingKeyPath: values.key,
@@ -1448,7 +1498,7 @@ async function main(argv: string[]): Promise<number> {
       });
 
       if (values.json) {
-        process.stdout.write(renderJson(result) + "\n");
+        writeOrPrint(renderJson(result), values.out, "JSON lock report");
       } else {
         process.stdout.write(renderLockReport(result, { color, ascii }) + "\n");
       }
@@ -1474,10 +1524,9 @@ async function main(argv: string[]): Promise<number> {
     }
     const live = values["no-live"] ? false : values.live ? true : undefined;
     try {
-      const isReportFile = Boolean(values.sarif || values.html || values.json);
       const report = await runVerify({
         target,
-        lockfilePath: values.lockfile ?? (isReportFile ? undefined : values.out),
+        lockfilePath: values.lockfile,
         publicKeyPath: values["public-key"],
         requireSignature: Boolean(values["require-signature"]),
         live,
@@ -1493,7 +1542,7 @@ async function main(argv: string[]): Promise<number> {
       } else if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON verify report");
       } else {
-        process.stdout.write(renderVerifyReport(report, { color, ascii }) + "\n");
+        writeOrPrint(renderVerifyReport(report, { color, ascii }), values.out, "verify report");
       }
 
       if (!report.ok) return 2;
@@ -1596,34 +1645,13 @@ async function main(argv: string[]): Promise<number> {
 
     if (values.sarif) {
       const sarif = renderSarifReport(report, { baseDir: demoHome ?? resolveScanBaseDir(target, cwd) });
-      if (values.out) {
-        const outPath = resolve(values.out);
-        mkdirSync(dirname(outPath), { recursive: true });
-        writeFileSync(outPath, sarif + "\n", "utf8");
-        process.stdout.write(`Wrote SARIF 2.1.0 report: ${outPath}\n`);
-      } else {
-        process.stdout.write(sarif + "\n");
-      }
+      writeOrPrint(sarif, values.out, "SARIF 2.1.0 report");
     } else if (values.html) {
       const html = renderHtmlReport(report);
-      if (values.out) {
-        const outPath = resolve(values.out);
-        mkdirSync(dirname(outPath), { recursive: true });
-        writeFileSync(outPath, html, "utf8");
-        process.stdout.write(`Wrote HTML report: ${outPath}\n`);
-      } else {
-        process.stdout.write(html + "\n");
-      }
+      writeOrPrint(html, values.out, "HTML report", false);
     } else if (values.json) {
       const json = renderJson(report);
-      if (values.out) {
-        const outPath = resolve(values.out);
-        mkdirSync(dirname(outPath), { recursive: true });
-        writeFileSync(outPath, json + "\n", "utf8");
-        process.stdout.write(`Wrote JSON report: ${outPath}\n`);
-      } else {
-        process.stdout.write(json + "\n");
-      }
+      writeOrPrint(json, values.out, "JSON report");
     } else {
       if (demoHome) {
         process.stdout.write("DEMO MODE: scanning a synthetic poisoned environment. Nothing on your machine was read.\n\n");
