@@ -77,7 +77,7 @@
         "canarywire.daemonStatePath": {
           "type": "string",
           "default": "",
-          "description": "Optional custom path to daemon.json (defaults to ~/.canarywire/daemon.json)."
+          "description": "Optional custom path to daemon.json (defaults to CANARYWIRE_DAEMON_STATE or ~/.canarywire/daemon.json)."
         },
         "canarywire.daemonUrl": {
           "type": "string",

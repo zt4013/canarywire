@@ -242,6 +242,32 @@ describe("Zero-Sudo User-Space Background Service Manager (`canarywire service`,
     expect(deadRes.running).toBe(false);
     expect(deadRes.detail).toContain("exited during startup");
 
+    // 1b. Verify undefined spawn return reports failure instead of success
+    const spawnFailRes = runService({
+      action: "install",
+      platform: "linux",
+      home: fakeHome,
+      execPath: process.execPath,
+      cliScriptPath: crashScript,
+      daemonStatePath: statePath,
+      execRunner: () => ({ ok: false, stdout: "", stderr: "no user bus" }),
+      spawner: () => undefined,
+    });
+    expect(spawnFailRes.running).toBe(false);
+    expect(spawnFailRes.detail).toContain("failed to spawn");
+
+    // 1c. Verify uninstall --dry-run reports real installed state
+    const unDry = runService({
+      action: "uninstall",
+      platform: "linux",
+      home: fakeHome,
+      dryRun: true,
+      daemonStatePath: statePath,
+      execRunner: () => ({ ok: true, stdout: "", stderr: "" }),
+    });
+    expect(unDry.dryRun).toBe(true);
+    expect(unDry.installed).toBe(true);
+
     // 2. Verify real defaultBackgroundSpawner writes child stderr into ~/.canarywire/logs/daemon.log
     runService({
       action: "install",

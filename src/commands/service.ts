@@ -121,6 +121,16 @@ function defaultBackgroundSpawner(cmd: string, args: string[], logPath: string):
       windowsHide: true,
       shell: false,
     });
+    child.on("error", (err) => {
+      try {
+        appendFileSync(logPath, `[canarywire service] Daemon spawn error: ${err.message}\n`, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+      } catch {
+        /* ignore */
+      }
+    });
     child.unref();
     return child.pid;
   } catch (err) {
@@ -448,7 +458,10 @@ export function runService(opts: ServiceOptions): ServiceReport {
         if (!en.ok) {
           // Container / WSL without systemd --user bus: start daemon in background directly
           spawnedPid = spawner(spec.executable, spec.args, logPathRaw);
-          detail = `Unit written; systemctl --user unavailable (${en.stderr.trim() || "no user bus"}), started background daemon directly.`;
+          detail =
+            spawnedPid !== undefined
+              ? `Unit written; systemctl --user unavailable (${en.stderr.trim() || "no user bus"}), started background daemon directly.`
+              : `Unit written; systemctl --user unavailable (${en.stderr.trim() || "no user bus"}) and background daemon failed to spawn; inspect ${shownLogPath}.`;
         }
       } else if (backend === "win32-hkcu-run") {
         const reg = runner("reg.exe", [
@@ -468,6 +481,9 @@ export function runService(opts: ServiceOptions): ServiceReport {
         const existingDesc = readDaemonDescriptor(statePath);
         if (!existingDesc) {
           spawnedPid = spawner(spec.executable, spec.args, logPathRaw);
+          if (spawnedPid === undefined) {
+            detail = `Autostart registered; background daemon failed to spawn; inspect ${shownLogPath}.`;
+          }
         }
       }
     }
@@ -545,6 +561,10 @@ export function runService(opts: ServiceOptions): ServiceReport {
     detail = `Would stop running daemon PID ${existingDesc.pid} and remove autostart entry.`;
   }
 
+  const uninstallStatus = dryRun
+    ? inspectServiceStatus({ home, platform, daemonStatePath: statePath, execRunner: runner })
+    : undefined;
+
   return {
     tool: "canarywire",
     version: packageVersion(),
@@ -553,8 +573,10 @@ export function runService(opts: ServiceOptions): ServiceReport {
     dryRun,
     platform,
     backend,
-    installed: false,
-    running: false,
+    installed: uninstallStatus ? uninstallStatus.installed : false,
+    running: uninstallStatus ? uninstallStatus.running : false,
+    ...(uninstallStatus?.pid !== undefined ? { pid: uninstallStatus.pid } : {}),
+    ...(uninstallStatus?.daemonUrl ? { daemonUrl: uninstallStatus.daemonUrl } : {}),
     definitionPath: shownDefPath,
     logPath: shownLogPath,
     commandLine,
