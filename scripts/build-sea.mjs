@@ -75,9 +75,10 @@ if (isMac) {
   run("codesign", ["--remove-signature", binaryPath]);
 }
 
+const POSTJECT_VERSION = "1.0.0-alpha.6";
 const postjectArgs = [
   "--yes",
-  "postject",
+  `postject@${POSTJECT_VERSION}`,
   binaryPath,
   "NODE_SEA_BLOB",
   blobPath,

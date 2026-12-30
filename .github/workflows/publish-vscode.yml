@@ -66,7 +66,7 @@ jobs:
       - name: Publish to Open VSX Registry (Cursor / Windsurf / Antigravity / VSCodium)
         if: env.DRY_RUN != 'true' && env.OPEN_VSX_TOKEN != ''
         shell: bash
-        run: npx --yes ovsx publish "${{ steps.vsix.outputs.path }}" -p "$OPEN_VSX_TOKEN"
+        run: npx --yes ovsx@1.5.0 publish "${{ steps.vsix.outputs.path }}" -p "$OPEN_VSX_TOKEN"
 
       - name: Notice when OPEN_VSX_TOKEN is not configured
         if: env.DRY_RUN != 'true' && env.OPEN_VSX_TOKEN == ''
@@ -75,7 +75,7 @@ jobs:
       - name: Publish to VS Code Marketplace
         if: env.DRY_RUN != 'true' && env.VSCE_PAT != ''
         shell: bash
-        run: npx --yes @vscode/vsce publish --packagePath "${{ steps.vsix.outputs.path }}" -p "$VSCE_PAT"
+        run: npx --yes @vscode/vsce@4.1.1 publish --packagePath "${{ steps.vsix.outputs.path }}" -p "$VSCE_PAT"
 
       - name: Notice when VSCE_PAT is not configured
         if: env.DRY_RUN != 'true' && env.VSCE_PAT == ''
