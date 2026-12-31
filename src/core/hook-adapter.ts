@@ -209,9 +209,12 @@ function collectTargetPaths(rawInput: Record<string, unknown>): string[] {
   }
 
   // Handle OpenAI Codex `apply_patch` / unified diff patch payloads
-  for (const patchKey of ["patch", "input", "diff"]) {
+  for (const patchKey of ["patch", "input", "diff", "content", "command", "cmd"]) {
     const patchVal = rawInput[patchKey];
-    if (typeof patchVal === "string" && (patchVal.includes("*** ") || patchVal.includes("+++ "))) {
+    if (
+      typeof patchVal === "string" &&
+      /^(?:\*\*\* (?:Add|Update|Delete) File:|\*\*\* Move to:|\+\+\+ |--- )/m.test(patchVal)
+    ) {
       for (const p of extractApplyPatchPaths(patchVal)) {
         push(p);
       }

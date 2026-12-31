@@ -92,7 +92,7 @@
 
 ### 3. `v1.0.0` Stability Contract & Open-Source Polish — ✅ Implemented
 - Freeze SemVer stability guarantees for CLI commands, flags, exit codes (`0`, `1`, `2`, `64`), `canarywire.lock.json` (`schemaVersion: 1`), `.canarywirerc.json`, `canarywire.baseline.json`, and JSON report schemas.
-- Add full `CHANGELOG.md` (`v0.2.0` → `v2.2.0`) and `SECURITY.md` (responsible disclosure policy).
+- Add full `CHANGELOG.md` (`v0.2.0` → `v3.0.0`) and `SECURITY.md` (responsible disclosure policy).
 
 ### 4. Release-Grade Distribution — ✅ Implemented
 - Automated five-target SEA binary builds (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) with `doctor --json` + `init --dry-run --json` smoke checks, `SHA256SUMS.txt`, and `Formula/canarywire.rb`.

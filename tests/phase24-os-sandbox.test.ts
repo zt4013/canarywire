@@ -307,7 +307,19 @@ describe("CLI validation for `--os-sandbox` and `--isolate`", () => {
       spawnSync(process.execPath, [cliPath, "trap", "--os-sandbox", "bogus", "--demo"], { encoding: "utf8" }).status,
     ).toBe(64);
 
-    const docProc = spawnSync(process.execPath, [cliPath, "doctor", "--json"], { encoding: "utf8" });
+    const isoHome = makeTempDir("cw-p24-doc-");
+    const docProc = spawnSync(process.execPath, [cliPath, "doctor", "--json"], {
+      cwd: isoHome,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: isoHome,
+        USERPROFILE: isoHome,
+        CANARYWIRE_DAEMON_STATE: join(isoHome, ".canarywire", "daemon.json"),
+        CANARYWIRE_ROUTES_PATH: join(isoHome, ".canarywire", "routes.json"),
+        CANARYWIRE_HOOK_SESSIONS_DIR: join(isoHome, ".canarywire", "hook-sessions"),
+      },
+    });
     const docJson = JSON.parse(docProc.stdout) as { checks: { id: string }[] };
     const checkIds = new Set(docJson.checks.map((c) => c.id));
     expect(checkIds.has("os-sandbox")).toBe(true);

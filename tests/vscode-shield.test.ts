@@ -406,58 +406,63 @@ describe("CanaryWire VS Code / Cursor / Windsurf / Antigravity Live Shield Exten
   });
 
   it("packages a valid zero-dependency <64 KB .vsix archive with icon & metadata via scripts/build-vscode.mjs", () => {
-    execFileSync(process.execPath, [resolve("scripts/build-vscode.mjs")], {
-      cwd: resolve("."),
-      stdio: "pipe",
-    });
+    const outRoot = mkdtempSync(join(tmpdir(), "cw-vsix-build-"));
+    try {
+      execFileSync(process.execPath, [resolve("scripts/build-vscode.mjs"), "--out-dir", outRoot], {
+        cwd: resolve("."),
+        stdio: "pipe",
+      });
 
-    const extPkg = JSON.parse(readFileSync(resolve("packages/vscode-shield/package.json"), "utf8")) as {
-      name: string;
-      version: string;
-    };
-    const bundlePath = resolve("packages/vscode-shield/out/extension.js");
-    const vsixPath = resolve(`packages/vscode-shield/${extPkg.name}-${extPkg.version}.vsix`);
-    expect(existsSync(bundlePath)).toBe(true);
-    expect(existsSync(vsixPath)).toBe(true);
+      const extPkg = JSON.parse(readFileSync(resolve("packages/vscode-shield/package.json"), "utf8")) as {
+        name: string;
+        version: string;
+      };
+      const bundlePath = join(outRoot, "out", "extension.js");
+      const vsixPath = join(outRoot, `${extPkg.name}-${extPkg.version}.vsix`);
+      expect(existsSync(bundlePath)).toBe(true);
+      expect(existsSync(vsixPath)).toBe(true);
 
-    const vsixBytes = statSync(vsixPath).size;
-    expect(vsixBytes).toBeGreaterThan(2048);
-    expect(vsixBytes).toBeLessThan(64 * 1024);
+      const vsixBytes = statSync(vsixPath).size;
+      expect(vsixBytes).toBeGreaterThan(2048);
+      expect(vsixBytes).toBeLessThan(64 * 1024);
 
-    const zipBuf = readFileSync(vsixPath);
-    expect(zipBuf.subarray(0, 4).toString("binary")).toBe("PK\x03\x04");
+      const zipBuf = readFileSync(vsixPath);
+      expect(zipBuf.subarray(0, 4).toString("binary")).toBe("PK\x03\x04");
 
-    const entries = listZipEntries(zipBuf);
-    const names = entries.map((e) => e.name);
-    expect(names).toEqual([
-      "[Content_Types].xml",
-      "extension.vsixmanifest",
-      "extension/package.json",
-      "extension/README.md",
-      "extension/LICENSE",
-      "extension/CHANGELOG.md",
-      "extension/icon.png",
-      "extension/out/extension.js",
-    ]);
+      const entries = listZipEntries(zipBuf);
+      const names = entries.map((e) => e.name);
+      expect(names).toEqual([
+        "[Content_Types].xml",
+        "extension.vsixmanifest",
+        "extension/package.json",
+        "extension/README.md",
+        "extension/LICENSE",
+        "extension/CHANGELOG.md",
+        "extension/icon.png",
+        "extension/out/extension.js",
+      ]);
 
-    const iconEntry = entries.find((e) => e.name === "extension/icon.png")!;
-    const rawIcon =
-      iconEntry.method === 8 ? inflateRawSync(iconEntry.compressed) : iconEntry.compressed;
-    expect(rawIcon.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      const iconEntry = entries.find((e) => e.name === "extension/icon.png")!;
+      const rawIcon =
+        iconEntry.method === 8 ? inflateRawSync(iconEntry.compressed) : iconEntry.compressed;
+      expect(rawIcon.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 
-    const pkgEntry = entries.find((e) => e.name === "extension/package.json")!;
-    const rawPkgJson =
-      pkgEntry.method === 8 ? inflateRawSync(pkgEntry.compressed) : pkgEntry.compressed;
-    expect(rawPkgJson.length).toBe(pkgEntry.uncompressedSize);
-    const parsedPkg = JSON.parse(rawPkgJson.toString("utf8")) as {
-      name: string;
-      version: string;
-      icon: string;
-      publisher: string;
-    };
-    expect(parsedPkg.name).toBe(extPkg.name);
-    expect(parsedPkg.version).toBe(extPkg.version);
-    expect(parsedPkg.icon).toBe("icon.png");
-    expect(parsedPkg.publisher).toBe("zt4013");
+      const pkgEntry = entries.find((e) => e.name === "extension/package.json")!;
+      const rawPkgJson =
+        pkgEntry.method === 8 ? inflateRawSync(pkgEntry.compressed) : pkgEntry.compressed;
+      expect(rawPkgJson.length).toBe(pkgEntry.uncompressedSize);
+      const parsedPkg = JSON.parse(rawPkgJson.toString("utf8")) as {
+        name: string;
+        version: string;
+        icon: string;
+        publisher: string;
+      };
+      expect(parsedPkg.name).toBe(extPkg.name);
+      expect(parsedPkg.version).toBe(extPkg.version);
+      expect(parsedPkg.icon).toBe("icon.png");
+      expect(parsedPkg.publisher).toBe("zt4013");
+    } finally {
+      rmSync(outRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { maskSecret } from "./secrets";
@@ -196,10 +196,18 @@ export class BlindTaintSessionStore {
     session.updatedAt = new Date(now).toISOString();
     session.expiresAt = new Date(now + this.ttlMs).toISOString();
     mkdirSync(this.sessionsDir, { recursive: true, mode: 0o700 });
-    writeFileSync(this.getSessionPath(sessionId), JSON.stringify(session, null, 2) + "\n", {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    const target = this.getSessionPath(sessionId);
+    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(session, null, 2) + "\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      renameSync(tmp, target);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
     pruneExpiredSessions(this.sessionsDir, now);
   }
 
@@ -610,5 +618,78 @@ export class BlindTaintSessionStore {
   getEffectiveSummary(sessionId: string, ancestorIds: readonly string[]): TaintSummary {
     const chain = [...ancestorIds.filter((id) => id && id !== sessionId), sessionId];
     return mergeTaintSummaries(chain.map((id) => this.getSummary(id)));
+  }
+
+  /**
+   * Scrub substrings matching persisted blind HMAC shingles across `[...ancestorIds, sessionId]`
+   * without ever storing or reading plaintext secrets on disk.
+   */
+  scrubTextAcrossLineage(
+    sessionIds: readonly string[],
+    text: string,
+  ): { scrubbed: string; replacedCount: number } {
+    if (!text || sessionIds.length === 0) return { scrubbed: text, replacedCount: 0 };
+    const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
+    const key = loadOrCreateHmacKey(this.keyPath);
+
+    interface MatchSpan {
+      start: number;
+      end: number;
+      sourceLabel: string;
+    }
+    const spans: MatchSpan[] = [];
+
+    for (const sid of uniqueIds) {
+      const session = this.loadSession(sid);
+      if (session.tokens.length === 0) continue;
+
+      const byLen = new Map<number, Map<string, string>>();
+      for (const rec of session.tokens) {
+        if (!rec.shingleLen || rec.shingleHmacs.length === 0) continue;
+        let lenMap = byLen.get(rec.shingleLen);
+        if (!lenMap) {
+          lenMap = new Map();
+          byLen.set(rec.shingleLen, lenMap);
+        }
+        for (const sh of rec.shingleHmacs) {
+          if (!lenMap.has(sh.h)) lenMap.set(sh.h, rec.sourceLabel);
+        }
+      }
+
+      for (const [len, lenMap] of byLen.entries()) {
+        if (text.length < len) continue;
+        for (let i = 0; i <= text.length - len; i++) {
+          const slice = text.slice(i, i + len);
+          const tag = hmacTag(key, "sh", slice, 16);
+          const sourceLabel = lenMap.get(tag);
+          if (sourceLabel) {
+            spans.push({ start: i, end: i + len, sourceLabel });
+          }
+        }
+      }
+    }
+
+    if (spans.length === 0) return { scrubbed: text, replacedCount: 0 };
+    spans.sort((a, b) => a.start - b.start || b.end - a.end);
+    const merged: MatchSpan[] = [];
+    for (const sp of spans) {
+      const prev = merged[merged.length - 1];
+      if (prev && sp.start <= prev.end) {
+        if (sp.end > prev.end) prev.end = sp.end;
+      } else {
+        merged.push({ ...sp });
+      }
+    }
+
+    let out = "";
+    let cursor = 0;
+    for (const sp of merged) {
+      out += text.slice(cursor, sp.start);
+      const safeLabel = sp.sourceLabel.replace(/[<>[\]\r\n]/g, "").slice(0, 64);
+      out += `<TAINTED_VALUE:source=${safeLabel}>`;
+      cursor = sp.end;
+    }
+    out += text.slice(cursor);
+    return { scrubbed: out, replacedCount: merged.length };
   }
 }

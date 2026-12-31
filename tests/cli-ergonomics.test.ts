@@ -20,8 +20,17 @@ function makeTempDir(prefix: string): string {
 }
 
 function runCli(args: string[]) {
+  const isoHome = makeTempDir("cw-cli-ergo-home-");
   return spawnSync(process.execPath, [cliPath, ...args], {
     encoding: "utf8",
+    env: {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      CANARYWIRE_DAEMON_STATE: join(isoHome, ".canarywire", "daemon.json"),
+      CANARYWIRE_ROUTES_PATH: join(isoHome, ".canarywire", "routes.json"),
+      CANARYWIRE_HOOK_SESSIONS_DIR: join(isoHome, ".canarywire", "hook-sessions"),
+    },
   });
 }
 
@@ -136,5 +145,25 @@ describe("CLI per-command flag validation & layered --help ergonomics", () => {
     expect(verifyRes.stdout).toBe("");
     expect(verifyRes.stderr).toContain("Wrote verify report:");
     expect(readFileSync(verifyTextPath, "utf8")).toContain("CANARYWIRE VERIFY");
+
+    // `scan --update-baseline` keeps stdout pure and rejects `-o/--out` with exit 64
+    const baseDir = makeTempDir("cw-cli-ergo-base-");
+    const baselinePath = join(baseDir, "canarywire.baseline.json");
+    const updConflict = runCli([
+      "scan",
+      baseDir,
+      "--update-baseline",
+      "--baseline",
+      baselinePath,
+      "-o",
+      join(baseDir, "report.json"),
+    ]);
+    expect(updConflict.status).toBe(64);
+    expect(updConflict.stderr).toContain("--update-baseline cannot be combined with -o/--out");
+
+    const updOk = runCli(["scan", baseDir, "--update-baseline", "--baseline", baselinePath]);
+    expect(updOk.status).toBe(0);
+    expect(updOk.stdout).toBe("");
+    expect(updOk.stderr).toContain("Wrote baseline");
   });
 });

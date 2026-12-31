@@ -23,10 +23,20 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function runCli(args: string[], cwd?: string) {
+function runCli(args: string[], cwd?: string, extraEnv?: NodeJS.ProcessEnv) {
+  const isoHome = makeTempDir("cw-p33-cli-home-");
   return spawnSync(process.execPath, [cliPath, ...args], {
     cwd,
     encoding: "utf8",
+    env: {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      CANARYWIRE_DAEMON_STATE: join(isoHome, ".canarywire", "daemon.json"),
+      CANARYWIRE_ROUTES_PATH: join(isoHome, ".canarywire", "routes.json"),
+      CANARYWIRE_HOOK_SESSIONS_DIR: join(isoHome, ".canarywire", "hook-sessions"),
+      ...extraEnv,
+    },
   });
 }
 
@@ -213,19 +223,27 @@ describe("Phase 3.3 — schemaVersion: 3 Full-Control-Plane Lockfile, CLI 3.0 Co
     expect(verRes.stdout.trim()).toBe("3.0.0");
   });
 
-  it("produces byte-for-byte reproducible .vsix v3.0.0 archives and renders multi-agent lineage & semantic judge tooltips", async () => {
+  it("produces byte-for-byte reproducible .vsix archives and renders multi-agent lineage & semantic judge tooltips", async () => {
     const scriptPath = resolve("scripts/build-vscode.mjs");
-    const vsixPath = resolve("packages/vscode-shield/canarywire-vscode-shield-3.0.0.vsix");
+    const extPkg = JSON.parse(readFileSync(resolve("packages/vscode-shield/package.json"), "utf8")) as {
+      name: string;
+      version: string;
+    };
+    const out1 = makeTempDir("cw-p33-vsix-a-");
+    const out2 = makeTempDir("cw-p33-vsix-b-");
+    const vsixName = `${extPkg.name}-${extPkg.version}.vsix`;
+    const vsixPath1 = join(out1, vsixName);
+    const vsixPath2 = join(out2, vsixName);
 
-    execFileSync(process.execPath, [scriptPath], { cwd: resolve("."), stdio: "pipe" });
-    expect(existsSync(vsixPath)).toBe(true);
-    const hash1 = createHash("sha256").update(readFileSync(vsixPath)).digest("hex");
+    execFileSync(process.execPath, [scriptPath, "--out-dir", out1], { cwd: resolve("."), stdio: "pipe" });
+    expect(existsSync(vsixPath1)).toBe(true);
+    const hash1 = createHash("sha256").update(readFileSync(vsixPath1)).digest("hex");
 
     // Wait > 1.1s so wall-clock DOS timestamp would differ if archive were non-deterministic
     await new Promise((r) => setTimeout(r, 1100));
 
-    execFileSync(process.execPath, [scriptPath], { cwd: resolve("."), stdio: "pipe" });
-    const hash2 = createHash("sha256").update(readFileSync(vsixPath)).digest("hex");
+    execFileSync(process.execPath, [scriptPath, "--out-dir", out2], { cwd: resolve("."), stdio: "pipe" });
+    const hash2 = createHash("sha256").update(readFileSync(vsixPath2)).digest("hex");
     expect(hash2).toBe(hash1);
 
     // Multi-agent lineage badge & semantic judge tooltip

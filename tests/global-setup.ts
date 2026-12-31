@@ -14,7 +14,12 @@ function newestMtimeMs(dirOrFile: string): number {
   let newest = st.mtimeMs;
   for (const entry of readdirSync(dirOrFile, { withFileTypes: true })) {
     const full = join(dirOrFile, entry.name);
-    const childNewest = entry.isDirectory() ? newestMtimeMs(full) : statSync(full).mtimeMs;
+    let childNewest = 0;
+    try {
+      childNewest = entry.isDirectory() ? newestMtimeMs(full) : statSync(full).mtimeMs;
+    } catch {
+      childNewest = 0;
+    }
     if (childNewest > newest) newest = childNewest;
   }
   return newest;
@@ -30,6 +35,7 @@ export default async function setup(): Promise<void> {
     newestMtimeMs(join(root, "src")),
     newestMtimeMs(join(root, "package.json")),
     newestMtimeMs(join(root, "tsup.config.ts")),
+    newestMtimeMs(join(root, "tsconfig.json")),
   );
 
   if (distMtime === 0 || srcNewest > distMtime) {
@@ -41,7 +47,7 @@ export default async function setup(): Promise<void> {
       platform: "node",
       target: "node20",
       outDir: join(root, "dist"),
-      clean: true,
+      clean: false,
       sourcemap: false,
       minify: false,
       splitting: false,

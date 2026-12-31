@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { WrapMode } from "../sandbox/stdio-firewall";
 import { extractToolPathOperations, normalizeTargetRepresentations } from "./path-guard";
@@ -223,9 +223,6 @@ const SHELL_MUTATION_PATTERNS: Array<{ label: string; re: RegExp }> = [
 const SHELL_NETWORK_EGRESS_RE =
   /\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|nc|ncat|netcat|socat|ssh|scp|sftp|ftp|telnet)\b/i;
 
-const LOOPBACK_ONLY_TARGET_RE =
-  /\b(?:https?:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|\b)/i;
-
 function dedupeStrings(lists: Array<readonly string[] | undefined>): string[] | undefined {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -330,7 +327,8 @@ export function attenuateCapabilities(opts: {
   const allowWriteLayers: string[][] = [];
   if (parentCeiling?.allowWriteLayers) {
     for (const layer of parentCeiling.allowWriteLayers) allowWriteLayers.push([...layer]);
-  } else if (baseRuntime?.fsAllowWrite && baseRuntime.fsAllowWrite.length > 0) {
+  }
+  if (baseRuntime?.fsAllowWrite && baseRuntime.fsAllowWrite.length > 0) {
     allowWriteLayers.push([...baseRuntime.fsAllowWrite]);
   }
   if (readOnlyFs) {
@@ -356,7 +354,7 @@ export function attenuateCapabilities(opts: {
   ]);
   const denyTools = dedupeStrings([parentCeiling?.denyTools, roleProfile?.denyTools]);
 
-  const baseOrParentDomains = parentCeiling?.allowedDomains ?? baseRuntime?.allowedDomains;
+  const baseOrParentDomains = intersectDomains(parentCeiling?.allowedDomains, baseRuntime?.allowedDomains);
   const allowedDomains = intersectDomains(baseOrParentDomains, roleProfile?.allowedDomains);
   const mode = strictestWrapMode(parentCeiling?.mode, roleProfile?.mode);
 
@@ -634,7 +632,7 @@ export function inspectCapabilityCeiling(opts: {
     }
 
     if (ceiling.allowedDomains !== undefined && ceiling.allowedDomains.length === 0) {
-      if (SHELL_NETWORK_EGRESS_RE.test(shellCmd) && !LOOPBACK_ONLY_TARGET_RE.test(shellCmd)) {
+      if (SHELL_NETWORK_EGRESS_RE.test(shellCmd) && !isStrictlyLoopbackShellNetworkCommand(shellCmd)) {
         violations.push({
           ruleId: "lineage-shell-egress-denied",
           severity: "high",
@@ -677,6 +675,121 @@ export function loadOrCreateLineageHmacKey(keyPath = defaultTaintHmacKeyPath()):
   mkdirSync(dirname(keyPath), { recursive: true, mode: 0o700 });
   writeFileSync(keyPath, key.toString("hex") + "\n", { encoding: "utf8", mode: 0o600 });
   return key;
+}
+
+/**
+ * Monotonically intersect two capability ceilings (`a ⊓ b`).
+ * Used when binding Channel C (`env`) so a signed `CANARYWIRE_CAP_CEILING` token
+ * can never widen a stricter parent ceiling already tracked in the lineage DAG.
+ */
+export function intersectCeilings(
+  a?: CapabilityCeiling,
+  b?: CapabilityCeiling,
+): CapabilityCeiling | undefined {
+  if (!a) return b;
+  if (!b) return a;
+
+  const readOnlyFs = Boolean(a.readOnlyFs || b.readOnlyFs);
+  const denyShellWrite = Boolean(a.denyShellWrite || b.denyShellWrite || readOnlyFs);
+
+  const allowWriteLayers: string[][] = [];
+  if (a.allowWriteLayers) {
+    for (const layer of a.allowWriteLayers) allowWriteLayers.push([...layer]);
+  }
+  if (b.allowWriteLayers) {
+    for (const layer of b.allowWriteLayers) allowWriteLayers.push([...layer]);
+  }
+  if (readOnlyFs) allowWriteLayers.push([]);
+
+  const allowToolLayers: string[][] = [];
+  if (a.allowToolLayers) {
+    for (const layer of a.allowToolLayers) allowToolLayers.push([...layer]);
+  }
+  if (b.allowToolLayers) {
+    for (const layer of b.allowToolLayers) allowToolLayers.push([...layer]);
+  }
+
+  const fsDenyWrite = dedupeStrings([a.fsDenyWrite, b.fsDenyWrite]);
+  const fsDenyRead = dedupeStrings([a.fsDenyRead, b.fsDenyRead]);
+  const deniedDomains = dedupeStrings([a.deniedDomains, b.deniedDomains]);
+  const denyTools = dedupeStrings([a.denyTools, b.denyTools]);
+  const allowedDomains = intersectDomains(a.allowedDomains, b.allowedDomains);
+  const mode = strictestWrapMode(a.mode, b.mode);
+
+  return {
+    ...(mode ? { mode } : {}),
+    ...(readOnlyFs ? { readOnlyFs: true } : {}),
+    ...(denyShellWrite ? { denyShellWrite: true } : {}),
+    ...(allowWriteLayers.length > 0 ? { allowWriteLayers } : {}),
+    ...(fsDenyWrite && fsDenyWrite.length > 0 ? { fsDenyWrite } : {}),
+    ...(fsDenyRead && fsDenyRead.length > 0 ? { fsDenyRead } : {}),
+    ...(allowedDomains !== undefined ? { allowedDomains } : {}),
+    ...(deniedDomains && deniedDomains.length > 0 ? { deniedDomains } : {}),
+    ...(allowToolLayers.length > 0 ? { allowToolLayers } : {}),
+    ...(denyTools && denyTools.length > 0 ? { denyTools } : {}),
+  };
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const NON_HTTP_EGRESS_RE =
+  /\b(?:ssh|scp|sftp|rsync|nc|ncat|netcat|socat|telnet|ftp|dig|nslookup|host)\b|\/dev\/(?:tcp|udp)\//i;
+const URL_IN_SHELL_RE = /https?:\/\/[^\s"'`<>|;)]+/gi;
+const NETWORK_CLIENT_INVOCATION_RE =
+  /\b(?:curl|wget|fetch|http(?!s?:\/\/)|httpie|invoke-webrequest|invoke-restmethod|iwr|irm)\b/gi;
+
+function stripUnquotedShellComments(shellCmd: string): string {
+  const lines = shellCmd.split(/\r?\n/);
+  const out: string[] = [];
+  for (const line of lines) {
+    let quote: "'" | '"' | undefined;
+    let escaped = false;
+    let cut = line.length;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]!;
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && quote !== "'") {
+        escaped = true;
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) quote = undefined;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
+        cut = i;
+        break;
+      }
+    }
+    out.push(line.slice(0, cut));
+  }
+  return out.join("\n");
+}
+
+function isStrictlyLoopbackShellNetworkCommand(shellCmd: string): boolean {
+  if (NON_HTTP_EGRESS_RE.test(shellCmd)) return false;
+  const activeCmd = stripUnquotedShellComments(shellCmd);
+  const urls = activeCmd.match(URL_IN_SHELL_RE) ?? [];
+  if (urls.length === 0) return false;
+  for (const rawUrl of urls) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const invocations = activeCmd.match(NETWORK_CLIENT_INVOCATION_RE) ?? [];
+  if (invocations.length > urls.length) return false;
+  return true;
 }
 
 export function signCapabilityToken(
@@ -995,11 +1108,9 @@ export class SessionLineageGraph {
       // Channel C: Process-tree environment variable (`CANARYWIRE_PARENT_SESSION` / signed `CANARYWIRE_CAP_CEILING`)
       else if (input.envParentId && this.canLinkParent(input.sessionId, input.envParentId)) {
         const parentNode = this.ensureNode(input.envParentId, nowMs, cwdTag);
-        const mergedParentCeiling = input.envCeiling
-          ? attenuateCapabilities({ parentCeiling: parentNode.ceiling, baseRuntime: input.baseRuntime }) ?? input.envCeiling
-          : parentNode.ceiling;
+        const combinedParentCeiling = intersectCeilings(parentNode.ceiling, input.envCeiling);
         const ceiling = attenuateCapabilities({
-          parentCeiling: input.envCeiling ?? mergedParentCeiling,
+          parentCeiling: combinedParentCeiling,
           roleProfile: explicitRole.profile,
           baseRuntime: input.baseRuntime,
         });
@@ -1159,10 +1270,18 @@ export class BlindLineageStore {
       handoffs: state.handoffs,
     };
     mkdirSync(this.sessionsDir, { recursive: true, mode: 0o700 });
-    writeFileSync(this.getFilePath(), JSON.stringify(payload, null, 2) + "\n", {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    const target = this.getFilePath();
+    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      renameSync(tmp, target);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
   }
 
   registerHandoff(input: RegisterHandoffInput): void {

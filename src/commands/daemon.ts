@@ -1328,6 +1328,35 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
       return;
     }
 
+    if (method === "POST" && pathname === "/api/hook/taint/scrub") {
+      let body: { sessionId?: unknown; ancestors?: unknown; text?: unknown };
+      try {
+        body = (await readJsonBody(req)) as { sessionId?: unknown; ancestors?: unknown; text?: unknown };
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      if (typeof body?.sessionId !== "string" || !body.sessionId.trim() || typeof body.text !== "string") {
+        sendJson(res, 400, { error: "Missing sessionId or text" });
+        return;
+      }
+      const ancestors = Array.isArray(body.ancestors)
+        ? body.ancestors.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [];
+      const chainIds = [...new Set([...ancestors, body.sessionId.trim()])];
+      let scrubbed = body.text;
+      let replacedCount = 0;
+      for (const sid of chainIds) {
+        const entry = hookTaintSessions.get(sid);
+        if (!entry) continue;
+        const resScrub = entry.tracker.scrubTaintedValues(scrubbed);
+        scrubbed = resScrub.scrubbed;
+        replacedCount += resScrub.replacedCount;
+      }
+      sendJson(res, 200, { ok: true, scrubbed, replacedCount });
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/hook/goal") {
       let body: { sessionId?: unknown; userPrompt?: unknown };
       try {

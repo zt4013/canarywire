@@ -192,18 +192,30 @@ describe("canarywire init, unwrap, and doctor", () => {
     const repo = makeTempDir();
     gitInit(repo);
 
+    const isoHome = makeTempDir();
+    const isoEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      CANARYWIRE_DAEMON_STATE: join(isoHome, ".canarywire", "daemon.json"),
+      CANARYWIRE_ROUTES_PATH: join(isoHome, ".canarywire", "routes.json"),
+      CANARYWIRE_HOOK_SESSIONS_DIR: join(isoHome, ".canarywire", "hook-sessions"),
+    };
     const initOut = execFileSync(process.execPath, [cliPath, "init", "--dry-run", "--json"], {
       cwd: repo,
       encoding: "utf8",
+      env: isoEnv,
     });
-    const initJson = JSON.parse(initOut) as { mode: string; dryRun: boolean; hook: { status: string } };
+    const initJson = JSON.parse(initOut) as { mode: string; dryRun: boolean; hook: { status: string; applied?: boolean } };
     expect(initJson.mode).toBe("init");
     expect(initJson.dryRun).toBe(true);
     expect(initJson.hook.status).toBe("installed");
+    expect(initJson.hook.applied).toBe(false);
 
     const docOut = execFileSync(process.execPath, [cliPath, "doctor", "--json"], {
       cwd: repo,
       encoding: "utf8",
+      env: isoEnv,
     });
     const docJson = JSON.parse(docOut) as { mode: string; ok: boolean; checks: unknown[] };
     expect(docJson.mode).toBe("doctor");

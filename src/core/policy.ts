@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseJsonc } from "../adapters/parsers";
 import type { WrapMode } from "../sandbox/stdio-firewall";
@@ -1195,10 +1196,18 @@ export function migrateConfigToPolicyV3(
     };
   }
 
-  return {
-    path: absPath,
-    created: !existed,
-    migrated: !existed || prevVersion !== 3 || opts.intentJudge !== undefined,
-    config: root as unknown as CanaryWireConfig,
-  };
+  const dryDir = mkdtempSync(join(tmpdir(), "cw-policy-dry-"));
+  try {
+    const dryFile = join(dryDir, ".canarywirerc.json");
+    writeFileSync(dryFile, JSON.stringify(root, null, 2) + "\n", "utf8");
+    const loaded = loadConfigFile(dryFile);
+    return {
+      path: absPath,
+      created: !existed,
+      migrated: !existed || prevVersion !== 3 || opts.intentJudge !== undefined,
+      config: loaded.config,
+    };
+  } finally {
+    rmSync(dryDir, { recursive: true, force: true });
+  }
 }

@@ -21,15 +21,16 @@ We aim to acknowledge reports within **72 hours** and coordinate a fix + advisor
 
 | Version | Supported |
 | --- | --- |
-| `2.x` | Yes (active feature & security fixes) |
+| `3.x` | Yes (active feature & security fixes) |
+| `2.x` | Security fixes only |
 | `1.x` | Security fixes only |
-| `< 1.0.0` | No — please upgrade to `2.2.0` or later |
+| `< 1.0.0` | No — please upgrade to `3.0.0` or later |
 
 ## Security Architecture & Honest Boundaries
 
 - **100% local, zero telemetry by default**: CanaryWire makes zero outbound telemetry requests and never uploads configs, code, secrets, or reports. Optional alert webhooks (`--webhook`) are strictly opt-in, enforce HTTPS on non-loopback targets, scrub secrets & `$HOME` to `[REDACTED]`, and sign payloads with `HMAC-SHA256` (`X-CanaryWire-Signature`).
 - **Zero runtime npm dependencies**: Distributed as a single bundled ESM file, checksummed 5-platform Node.js SEA standalone binaries, and a zero-dependency local-only IDE `.vsix` extension (`packages/vscode-shield`, enforcing PID liveness & strict `http://127.0.0.1` SSE origin so daemon tokens never leak externally).
-- **Secret & blind taint handling**: Reports, terminal outputs, `--wall-of-shame`, baselines, `canarywire.lock.json` (`schemaVersion: 2` + Ed25519 signing), and short-lived native hook stores (`~/.canarywire/hook-sessions/*.json`, `0600` keyed HMAC-SHA256 shingles) never persist raw secrets to disk.
-- **Anti-self-tamper & path capability guard**: `path-guard.ts` (`-32005`) and `shell-guard.ts` (`shell-control-file-tamper`) block prompt-injected agents from modifying `.canarywirerc.json`, `canarywire.lock.json`, 5-client hook/MCP configs, `.git/hooks/**`, `.github/workflows/**`, `~/.ssh/**`, and shell startup profiles.
+- **Secret & blind taint handling**: Reports, terminal outputs, `--wall-of-shame`, baselines, `canarywire.lock.json` (`schemaVersion: 3` + Ed25519 signing, transitional `--allow-v2`), and short-lived native hook stores (`~/.canarywire/hook-sessions/*.json`, `0600` keyed HMAC-SHA256 shingles) never persist raw secrets to disk.
+- **Anti-self-tamper & path capability guard**: `path-guard.ts` (`-32005`) and `shell-guard.ts` (`shell-control-file-tamper`) block prompt-injected agents from modifying `.canarywirerc.json`, `canarywire.lock.json`, 6-client hook/MCP configs (incl. `.codex/*`), `.git/hooks/**`, `.github/workflows/**`, `~/.ssh/**`, and shell startup profiles.
 - **HTML/Terminal output safety**: Untrusted strings pass through `visualize` / `sanitizeForTerminal` and strict `escapeHtml` with a restrictive CSP (`default-src 'none'; style-src 'unsafe-inline'`).
 - **User-space & OS-native sandbox boundary**: `trap`, `wrap`, and `proxy` run in user space without `sudo`/Administrator. Passing `--isolate` (`--os-sandbox auto|strict`) layers OS-native containment — macOS Seatbelt (`/usr/bin/sandbox-exec`), Linux Bubblewrap (`bwrap`) / `unshare`, and Windows process-tree + isolated scratch/env scrubbing (`canarywire doctor` reports exact host capabilities). Stock Windows lacks unprivileged network namespaces without admin/WFP, and multi-call 1-character/semantic LLM paraphrasing remains an inherent side channel.

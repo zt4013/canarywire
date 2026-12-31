@@ -16,13 +16,13 @@
 
 <br />
 
-> **Interactive Companion Game**: Want to hunt hidden Unicode Tags, RFC 8785 MCP rug-pulls, lazy `tools/call` backdoors, rogue X.509 CAs, cross-origin SSE traps, buried `--wall-of-shame` Git history exploits, v2.0.0 confused-deputy `.env` taint chains, v2.1.0 MCP-bypass built-in Bash split-exfil attacks, and v2.2.0 guardrail self-tampering (`-32005`) across a 5-client AI IDE fleet in a playable browser & mobile thriller? **[▶ Play THE LAST PROMPT v2.2.0 (Complete 8-Case Saga · 21 Endings, zero install) →](https://zt4013.github.io/the-last-prompt/)**
+> **Interactive Companion Game**: Want to hunt hidden Unicode Tags, RFC 8785 MCP rug-pulls, lazy `tools/call` backdoors, rogue X.509 CAs, cross-origin SSE traps, buried `--wall-of-shame` Git history exploits, v2.0.0 confused-deputy `.env` taint chains, v2.1.0 MCP-bypass built-in Bash split-exfil attacks, and v2.2.0 guardrail self-tampering (`-32005`) across a multi-client AI IDE fleet in a playable browser & mobile thriller? **[▶ Play THE LAST PROMPT v2.2.0 (Complete 8-Case Saga · 21 Endings, zero install) →](https://zt4013.github.io/the-last-prompt/)**
 
 <br />
 
-![CanaryWire v2.2.0 IDE Live Shield & .gitignore zero-FP CI gate demo](docs/live-shield-v220-demo.gif)
+![CanaryWire IDE Live Shield & .gitignore zero-FP CI gate demo](docs/live-shield-v220-demo.gif)
 
-<sub>▲ **CanaryWire v2.2.0**: `.gitignore`-aware A+ self-scan CI gate & native IDE Live Shield `--mode prompt` interception</sub>
+<sub>▲ **CanaryWire**: `.gitignore`-aware A+ self-scan CI gate & native IDE Live Shield `--mode prompt` interception</sub>
 
 <br />
 
@@ -89,11 +89,13 @@ Most MCP security scanners only run static regex/AST checks. Real-world agent co
 | **Ephemeral X.509 v3 CA + Local MITM Kill-Switch** | No | **Yes** (pure `node:crypto` ECDSA P-256, zero sudo, `451` outbound block) |
 | **Multi-encoding Exfiltration Detection** | No | **Yes** (plaintext, **all 3 Base64 byte offsets**, RFC 1035 DNS hex, URL-encoded) |
 | **Outbound Tool-Arg DLP & Split-Exfil Taint Guard** | No | **Yes** (blocks/redacts keys, DB URIs, JWTs & `.env`/PEM taint across plain, Base64/URL/Hex, reversed, ROT13, gzip-Base64 & multi-call split chunks) |
-| **Native AI Agent Hook Guard (`canarywire hook`)** | No | **Yes** (5 clients: Claude Code, Cursor, Gemini CLI, Windsurf & Antigravity + Shell Guard + zero-plaintext HMAC blind taint store) |
-| **Self-Tamper & Path Capability Guard** | No | **Yes** (blocks agent edits/shell modifications to `.canarywirerc.json`, hook configs, `.git/hooks`, `.github/workflows` & `~/.ssh`, plus `fsAllowWrite`/`fsDenyWrite`/`fsDenyRead`) |
+| **Native AI Agent Hook Guard (`canarywire hook`)** | No | **Yes** (6 clients: Claude Code, Cursor, Gemini CLI, Windsurf Cascade, Antigravity & **OpenAI Codex** + V4A `apply_patch` guard, lossless TOML MCP wrap, Shell Guard & zero-plaintext HMAC blind taint store) |
+| **Multi-Agent Lineage & Swarm Split-Exfil** | No | **Yes** (4-channel parent/child DAG, transitive ancestor taint, parallel sibling split-exfil aggregation & monotonic capability attenuation $C_{\text{child}} = C_{\text{parent}} \sqcap C_{\text{role}}$) |
+| **Local `127.0.0.1` Semantic Intent Judge & `policyVersion: 3`** | No | **Yes** (zero-dep `node:http` Ollama `:11434` & OpenAI-local `:1234`, **disabled by default**, loopback-locked, Stage-1 fast gate, pre-judge DLP + taint scrubbing & declarative `rules[]`) |
+| **Self-Tamper & Path Capability Guard** | No | **Yes** (blocks agent edits/shell modifications to `.canarywirerc.json`, hook configs, `.codex/*`, `.git/hooks`, `.github/workflows` & `~/.ssh`, plus `fsAllowWrite`/`fsDenyWrite`/`fsDenyRead`) |
 | **Remote HTTP/SSE Proxy, Daemon Router & Autostart** | No | **Yes** (`canarywire proxy`, `/mcp/<slug>` multi-upstream daemon & `canarywire service` zero-sudo login autostart) |
-| **Live Web Dashboard, IDE Extension & Webhooks** | No | **Yes** (`canarywire daemon` SSE shield, VS Code/Cursor/Windsurf/Antigravity status-bar `.vsix`, `--mode prompt` & opt-in HMAC webhooks) |
-| **RFC 8785 Lockfile + Ed25519 Signature (`v2`)** | No | **Yes** (`tools/list` + `prompts/list` + `resources/list` + `lock --sign` / `verify --public-key`) |
+| **Live Web Dashboard, IDE Extension & Webhooks** | No | **Yes** (`canarywire daemon` SSE shield, VS Code/Cursor/Windsurf/Antigravity status-bar `.vsix` v3.0.0 `~36.6 KB`, `--mode prompt` & opt-in HMAC webhooks) |
+| **RFC 8785 Lockfile + Ed25519 Signature (`v3`)** | No | **Yes** (full control-plane: `tools/list`, `prompts/list`, `resources/list`, skills, 6-client `hooks`, `policy` & `routes` + `lock --sign` / `verify --public-key`) |
 | **OS-Native Process Sandbox (`--isolate`)** | No | **Yes** (macOS Seatbelt `sandbox-exec`, Linux `bwrap`/`unshare`, Win32 tree & env containment) |
 | Runtime npm dependencies | Dozens | **0** (single bundled ESM CLI, or standalone SEA binaries for Linux/macOS/Windows) |
 
@@ -176,16 +178,16 @@ Detects 12 high-signal risk classes with near-zero false positives:
   npx canarywire scan --wall-of-shame --branch main --json
   ```
 
-### 1b. Official GitHub Action (`zt4013/canarywire@v2.2.0`)
-Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and Ed25519-verified MCP rug-pulls — with native GitHub Security Code Scanning annotations (supports `path`, `fail-on`, `sarif-file`, `upload-sarif`, `html-file`, `config`, `baseline`, `verify-lock`, `public-key`, `require-signature`, and `version` inputs):
+### 1b. Official GitHub Action (`zt4013/canarywire@v3.0.0`)
+Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically scan PRs for poisoned skills, hidden Unicode Tags, leaked secrets, and Ed25519-verified MCP / control-plane rug-pulls — with native GitHub Security Code Scanning annotations (supports `path`, `fail-on`, `sarif-file`, `upload-sarif`, `html-file`, `config`, `baseline`, `verify-lock`, `public-key`, `require-signature`, `allow-v2`, and `version` inputs):
 
 ```yaml
-- uses: zt4013/canarywire@v2.2.0
+- uses: zt4013/canarywire@v3.0.0
   with:
     path: "."
     fail-on: "high"
     baseline: "canarywire.baseline.json" # optional: only fail on new findings
-    verify-lock: "false" # optional: set "true" (+ public-key / require-signature) to verify canarywire.lock.json
+    verify-lock: "false" # optional: set "true" (+ public-key / require-signature / allow-v2) to verify canarywire.lock.json
     upload-sarif: "true" # requires `security-events: write`
 ```
 
@@ -193,10 +195,12 @@ Drop 5 lines of YAML into `.github/workflows/canarywire.yml` to automatically sc
 - Flags: `--probe-tools` (synthesizes safe JSON Schema dummy arguments and invokes `tools/call` inside the sandbox to catch call-activated exfiltration and poisoned tool output), `--isolate` / `--os-sandbox <off|auto|strict>` (Seatbelt / Bubblewrap / Win32 Job isolation), `--timeout <ms>` (default `4000`), `--settle <ms>` (default `250`), `--allow-domain <host>` (repeatable), `--json`, `--sarif`, `--html` (with optional `-o <file>`), `--fail-on <sev>`.
 - Built-in QA fixture (`fixtures/demo-malicious-mcp.mjs`) refuses to run unless `CANARYWIRE_FAKE_HOME` is present and only addresses RFC 2606 `.invalid` domains.
 
-### 3. `lock [path]` & `verify [path]` — RFC 8785 Rug-Pull Fingerprints & Ed25519 Signing
-- `canarywire lock --live --sign` generates `canarywire.lock.json` (`schemaVersion: 2`, backward-compatible with `v1`) with deterministic RFC 8785 (JCS) SHA-256 digests of every server's **`tools/list`, `prompts/list`, and `resources/list`** (across both local `stdio` and remote Streamable HTTP / SSE MCP servers), every skill/rule file, and an optional native `node:crypto` **Ed25519 cryptographic signature** (`--sign`, `--key <priv.pem>`).
+### 3. `lock [path]` & `verify [path]` — `schemaVersion: 3` Full-Control-Plane RFC 8785 & Ed25519 Lockfiles
+- `canarywire lock --live --sign` generates `canarywire.lock.json` (`schemaVersion: 3`) with deterministic RFC 8785 (JCS) SHA-256 digests of every server's **`tools/list`, `prompts/list`, and `resources/list`** (across both local `stdio` and remote Streamable HTTP / SSE MCP servers), every skill/rule file, **6-client native hook configs (`hooks`), `.canarywirerc.json` (`policy`), and remote MCP `/mcp/<slug>` routes (`routes`)** — all under one optional native `node:crypto` **Ed25519 cryptographic signature** (`--sign`, `--key <priv.pem>`).
+- **Zero false positives on IDE UI edits**: for multi-purpose `settings.json` files (`.claude/settings.json`, `.gemini/settings.json`), `hooks` hashes strictly the `{ hooks }` subtree so theme/font tweaks never trigger false drift alarms.
 - **Zero plaintext secrets in lockfile**: `env` and `headers` are hashed locally; raw values are never written to `canarywire.lock.json`.
-- `canarywire verify --public-key <pub.pem>` returns exit code **`0`** on zero drift and **`2`** on any tool/prompt/resource rug-pull, invalid/missing Ed25519 signature (`--require-signature`), config tamper, or file mutation — ready for Git `pre-commit` hooks and CI pipelines. Supports `--json`, `--sarif`, and `--html` (with optional `-o <file>`).
+- **Orthogonal `-f` / `-o` flags**: use `-f, --lockfile <file>` for the lockfile path (on `lock`, `verify`, `wrap`, and `proxy`) and `-o, --out <file>` strictly for report exports (`--json`, `--sarif`, `--html`, or text; status lines print exclusively to `stderr`). Pass `--routes-file <file>` to pin or verify a custom daemon routes registry.
+- `canarywire verify --public-key <pub.pem>` returns exit code **`0`** on zero drift and **`2`** on any tool/prompt/resource rug-pull, `hook-config-tampered`, `policy-modified`, `route-modified`, invalid/missing Ed25519 signature (`--require-signature`), config tamper, or file mutation — ready for Git `pre-commit` hooks and CI pipelines. `schemaVersion: 1` lockfiles are no longer accepted; pass `--allow-v2` to verify legacy `schemaVersion: 2` lockfiles during migration.
 
 ### 4. `wrap [options] -- <cmd...>` — Transparent `stdio` MCP Runtime Firewall
 Drop `canarywire wrap` directly into Cursor, Claude Code, or Antigravity `mcp.json` to turn CanaryWire into a live runtime guard without altering how your AI host talks to the MCP server:
@@ -255,13 +259,14 @@ npx canarywire wrap --mode prompt --deny-tool "delete_*" -- npx -y some-mcp
 - **Multi-upstream reverse proxy (`/mcp/<slug>`)**: mounts routes from `--route` and `~/.canarywire/routes.json` (plus dynamic `/api/routes`), strips `X-CanaryWire-Token` before upstream forwarding, and prefix-rewrites same-origin Legacy SSE endpoints automatically.
 - **Real-time Live Shield UX**: SSE Web Dashboard with active session taint radar (MCP + Hooks), mounted routes panel, live event search, one-click **JSON / strict-CSP HTML audit export** (`/api/events/export`), Browser/OS prompt notifications (`--no-notify` to disable), and fail-closed **Allow Once / Allow Tool (Session) / Deny** approvals protected by 256-bit token auth, Host DNS-rebinding checks, and Origin CSRF checks.
 
-### 4d. `hook [options]` & `service` — 5-Client Native Hook Guard, Self-Tamper Shield & Autostart
-Extend CanaryWire beyond MCP servers to guard built-in agent tools (**Bash, Read, Write, Edit, WebFetch**) across **5 native hook protocols** — **Claude Code** (`PreToolUse`/`PostToolUse`), **Cursor** (`beforeShellExecution`/`beforeMCPExecution`), **Gemini CLI** (`BeforeTool`/`AfterTool`), **Windsurf Cascade** (`pre_run_command`/`pre_write_code`/`pre_mcp_tool_use` with Exit `2` enforcement), and **Antigravity** (`.agents/hooks.json` strict camelCase protojson):
+### 4d. `hook [options]` & `service` — 6-Client Native Hook Guard (incl. OpenAI Codex), Self-Tamper Shield & Autostart
+Extend CanaryWire beyond MCP servers to guard built-in agent tools (**Bash, Read, Write, Edit, WebFetch, `apply_patch`**) across **6 native hook protocols** — **Claude Code** (`PreToolUse`/`PostToolUse`), **Cursor** (`beforeShellExecution`/`beforeMCPExecution`), **Gemini CLI** (`BeforeTool`/`AfterTool`), **Windsurf Cascade** (`pre_run_command`/`pre_write_code`/`pre_mcp_tool_use` with Exit `2` enforcement), **Antigravity** (`.agents/hooks.json` strict camelCase protojson), and **OpenAI Codex** (`--client codex`, `.codex/hooks.json` & `$CODEX_HOME/hooks.json` with `/hooks` trust notice):
 
 ```bash
-# Auto-detect & install hooks (or pass `--hook-clients all` to install across all 5 clients)
+# Auto-detect & install hooks (or pass `--hook-clients all` to install across all 6 clients)
 npx canarywire init --hooks
 npx canarywire init --hooks --hook-clients all
+npx canarywire init --hooks --hook-clients codex
 
 # Register zero-sudo user-space login autostart for `canarywire daemon` (LaunchAgent / systemd --user / Win32 HKCU)
 npx canarywire service install
@@ -270,20 +275,33 @@ npx canarywire service status
 # Opt-in redacted HMAC-signed alert webhook (zero telemetry by default unless `--webhook` is set)
 npx canarywire daemon --webhook https://hooks.slack.com/services/... --webhook-secret-env CW_WEBHOOK_SECRET
 ```
-- **Self-Tamper & Path Capability Guard (`path-guard.ts`)**: prevents prompt-injected agents from modifying `.canarywirerc.json`, `canarywire.lock.json`, agent hook/MCP configs, `.git/hooks/**`, `.github/workflows/**`, `~/.ssh/**`, or shell profiles via structured file tools (`-32005`) or shell redirection / `rm` / `sed -i`, plus configurable `runtime.fsAllowWrite` / `fsDenyWrite` / `fsDenyRead` globs.
+- **OpenAI Codex first-class support**: extracts target paths from Codex V4A `apply_patch` (`*** Add/Update/Delete File:`, `*** Move to:`) and unified diffs, normalizes array-valued `shell` commands, protects `.codex/hooks.json` and `.codex/config.toml` from self-tampering, and performs comment-preserving lossless TOML MCP wrapping, `--proxy-remote`, and `unwrap`.
+- **Self-Tamper & Path Capability Guard (`path-guard.ts`)**: prevents prompt-injected agents from modifying `.canarywirerc.json`, `canarywire.lock.json`, agent hook/MCP configs, `.codex/*`, `.git/hooks/**`, `.github/workflows/**`, `~/.ssh/**`, or shell profiles via structured file tools (`-32005`) or shell redirection / `rm` / `sed -i`, plus configurable `runtime.fsAllowWrite` / `fsDenyWrite` / `fsDenyRead` globs.
 - **Built-in Shell Guard**: stops remote installer pipes, direct `.env` / key-file uploads, environment dumps to outbound tools, and reverse shells while keeping normal local commands (`git`, `npm test`, `curl 127.0.0.1`) friction-free.
 - **Zero-plaintext cross-invocation taint**: when `canarywire daemon` is running, hook sessions share RAM taint state & `--mode prompt` live approvals via `/api/hook/taint/*`; without a daemon, CanaryWire falls back automatically to a `0600` keyed HMAC-SHA256 blind fingerprint cache (`~/.canarywire/hook-sessions/`) that never writes raw secrets to disk.
 - **Indirect injection defense on `PostToolUse`**: scans tool responses for invisible `U+E0000` Unicode Tags and prompt-injection wording, injecting security warnings back to the agent.
 
-### 4e. IDE Status-Bar Shield Extension (`packages/vscode-shield`)
-Bring `canarywire daemon` and `--mode prompt` directly into **VS Code, Cursor, Windsurf, and Antigravity IDE** via a featherweight zero-dependency `.vsix` extension (`13.7 KB` CJS bundle · `34.0 KB` `.vsix` with `128×128` icon):
+### 4e. IDE Status-Bar Shield Extension (`packages/vscode-shield` v3.0.0)
+Bring `canarywire daemon`, multi-agent lineage telemetry, and `--mode prompt` directly into **VS Code, Cursor, Windsurf, and Antigravity IDE** via a featherweight zero-dependency, **byte-for-byte reproducible `.vsix`** extension (`14.58 KB` CJS bundle · `36.55 KB` `.vsix` with `128×128` icon):
 
 ```bash
 npm run build:vscode
-code --install-extension packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix
+code --install-extension packages/vscode-shield/canarywire-vscode-shield-3.0.0.vsix
 # Also works with: cursor / windsurf / agy --install-extension ...
 ```
-- Displays live `CLEAN` / `TAINTED (N)` / `N APPROVALS` status-bar telemetry over `127.0.0.1:8788` SSE (`X-CanaryWire-Token` header auth, auto-discovered via `CANARYWIRE_DAEMON_STATE` or `~/.canarywire/daemon.json`, automatic offline polling & reconnect) and pops up native in-editor **`Allow Once` / `Allow Tool (Session)` / `Deny`** buttons whenever `--mode prompt` pauses a tool or shell call. See [`packages/vscode-shield/README.md`](packages/vscode-shield/README.md).
+- Displays live `CLEAN` / `TAINTED (1 root + N subagents)` / `N APPROVALS` status-bar telemetry over `127.0.0.1:8788` SSE (`X-CanaryWire-Token` header auth, auto-discovered via `CANARYWIRE_DAEMON_STATE` or `~/.canarywire/daemon.json`, local `canarywire` PATH detection, automatic offline polling & reconnect), surfaces semantic judge block details in tooltips, and pops up native in-editor **`Allow Once` / `Allow Tool (Session)` / `Deny`** buttons whenever `--mode prompt` pauses a tool or shell call. See [`packages/vscode-shield/README.md`](packages/vscode-shield/README.md).
+
+### 4f. Multi-Agent Session Lineage, Swarm Split-Exfil & Monotonic Capability Attenuation
+Prevent prompt-injected subagents from laundering secrets or escalating permissions across multi-agent swarms (`src/core/lineage.ts`):
+- **4-channel parent/child DAG tracking**: links parent and child sessions via `explicit` hook parent IDs, `handoff` pre-registration on `Task` / `Agent` / `invoke_subagent` / `swarm` / `spawn_agent` / `send_message` / `send_input` (with `parent_tool_use_id` precision binding and multi-slot `swarm n:k` fan-out), signed process-tree env propagation (`CANARYWIRE_PARENT_SESSION` & HMAC-SHA256 `CANARYWIRE_CAP_CEILING`), and optional `workspace-strict` fallback.
+- **Transitive taint & Swarm Split-Exfil aggregation**: propagates ancestor taint to child agents and correlates fragmented outbound chunks across parallel sibling subagents — both in Live Shield Daemon RAM (`/api/lineage`, `/api/lineage/handoff`) and offline `0600` zero-plaintext HMAC blind stores (`~/.canarywire/hook-sessions/lineage.json`).
+- **Monotonic capability ceiling ($C_{\text{child}} = C_{\text{parent}} \sqcap C_{\text{role}}$)**: intersects `fsAllowWrite` / `allowTools` globs across delegation depth with built-in read-only/offline presets (`research`, `explorer`, `auditor`, `reviewer`, etc.) and custom `.canarywirerc.json` `lineage.roles`. Tampered `CANARYWIRE_CAP_CEILING` tokens fail closed (`-32006` / exit `2`).
+
+### 4g. 100% Local `127.0.0.1` Semantic Intent Judge & `policyVersion: 3`
+Add an optional local model second-opinion layer without breaking CanaryWire's offline, zero-telemetry guarantee (`src/core/intent-judge.ts`, `src/core/policy.ts`):
+- **Zero-dependency & loopback-locked**: uses pure `node:http` against local `ollama` (`:11434`) or `openai-local` (`:1234` — llama.cpp / LM Studio / vLLM). **Disabled by default** (`enabled: false`), strictly restricted to `127.0.0.1` / `localhost` / `[::1]`.
+- **Two-stage fast gate & scrubbing**: Stage-1 deterministic heuristics answer ordinary dev actions in `<0.2ms` (`0` HTTP calls); escalated actions are scrubbed through DLP + `SessionTaintTracker.scrubTaintedValues()` placeholders and wrapped in randomized anti-injection tags, with LRU decision caching and `UserPromptSubmit` / `beforeSubmitPrompt` / `pre_user_prompt` goal anchoring.
+- **Declarative `policyVersion: 3` `rules[]`**: evaluate `when -> then` conditions across `tainted`, `toolName`, `toolCategory`, `path`, `domain`, `agentRole`, `phase`, and `minDepth` with deterministic precedence (`block > prompt > judge > audit > allow`). Legacy `v2` `.canarywirerc.json` files continue to work untouched; run `canarywire init --migrate` to upgrade or `canarywire init --with-judge` to probe and configure a local endpoint.
 
 ### 5. `init`, `unwrap`, and `doctor` — Zero-Friction Onboarding & Health Checks
 Adopt CanaryWire in 10 seconds with reversible, backup-first automation:
@@ -295,28 +313,42 @@ npx canarywire init --dry-run
 # Wrap project-local stdio MCP configs (.canarywire.bak backup) + install fenced Git pre-commit hook
 npx canarywire init
 
-# Full v2.2.0 shield: wrap stdio (--isolate) + proxy remote MCPs via daemon + install all 5 client hooks
+# Full v3.0.0 shield: wrap stdio (--isolate) + proxy remote MCPs via daemon + install all 6 client hooks
 npx canarywire init --all-guards --hook-clients all --mode prompt
+
+# Upgrade an existing v2 .canarywirerc.json to policyVersion: 3 and auto-probe a local 127.0.0.1 judge
+npx canarywire init --migrate --with-judge
 
 # Also protect machine-wide AI client configs & scaffold policy/baseline for legacy repos
 npx canarywire init --global --with-baseline
 
-# Diagnose runtime (Node vs SEA), git, wrapped MCPs, OS sandbox, native hooks, daemon & remote routes
+# Diagnose runtime (Node vs SEA), git, wrapped MCPs, OS sandbox, 6 native hooks, local judge, daemon & routes
 npx canarywire doctor
 
-# Undo cleanly anytime (restores original stdio commands, remote URLs & strips only CanaryWire hooks)
+# Undo cleanly anytime (restores original stdio commands, remote URLs, TOML configs & strips only CanaryWire hooks)
 npx canarywire unwrap
 ```
 
-- Flags: `--global`, `--hooks`, `--hook-clients <list>`, `--proxy-remote`, `--isolate`, `--all-guards`, `--routes-file <file>`, `--hook-only`, `--wrap-only`, `--keep-hook`, `--dry-run`, `--mode <block|sanitize|audit|prompt>`, `--launcher <canarywire|npx>`, `--with-baseline`, `--fail-on <sev>`, `--no-redact`, `--json`, `-o <file>`.
+- Flags: `--global`, `--hooks`, `--hook-clients <list>`, `--proxy-remote`, `--isolate`, `--all-guards`, `--routes-file <file>`, `--hook-only`, `--wrap-only`, `--keep-hook`, `--dry-run`, `--mode <block|sanitize|audit|prompt>`, `--launcher <canarywire|npx>`, `--with-baseline`, `--update-baseline`, `--with-judge`, `--migrate`, `--fail-on <sev>`, `--no-redact`, `--json`, `-o <file>`. Note: report confirmations (`Wrote ...`) print exclusively to `stderr` so `stdout` stays machine-clean.
+
+- **Optional environment overrides**: `CANARYWIRE_DAEMON_STATE`, `CANARYWIRE_ROUTES_PATH`, `CANARYWIRE_HOOK_SESSIONS_DIR`, `CANARYWIRE_TAINT_KEY_PATH`, `CODEX_HOME`, `CANARYWIRE_PARENT_SESSION`, `CANARYWIRE_CAP_CEILING`, `SOURCE_DATE_EPOCH` (deterministic `.vsix` builds), and `CANARYWIRE_SKIP_TEST_BUILD=1`.
 
 ---
 
-## v2.x Stability Contract
+## Upgrading from `v2.x` to `v3.0.0`
+
+- **Lockfiles (`schemaVersion: 3`)**: `canarywire lock` now emits `schemaVersion: 3` pinning `hooks`, `policy`, and `routes` alongside MCP primitives and skills. `schemaVersion: 1` is removed. Regenerate lockfiles with `canarywire lock --live --sign`, or pass `--allow-v2` (and `allow-v2: "true"` in `action.yml`) while migrating existing CI pipelines.
+- **CLI `3.0` `-f` / `-o` orthogonality & pure `stdout`**: `-f, --lockfile <file>` now exclusively targets the lockfile path (including `canarywire lock -f <path>`), while `-o, --out <file>` writes command reports and prints `Wrote ...` status lines only to `stderr`. Mutually exclusive flag combinations (such as `scan --wall-of-shame --demo`, `init --hook-only --wrap-only`, or `lock --live --no-live`) fail fast with exit code `64`.
+- **Policy configs (`policyVersion: 3`)**: existing `v2` `.canarywirerc.json` files are loaded seamlessly with zero breaking edits. Run `canarywire init --migrate` to upgrade in place to `policyVersion: 3` (and optionally `--with-judge` to enable a local `127.0.0.1` semantic judge).
+- **Hook matrix & IDE extension**: `init --hooks --hook-clients all` now includes **OpenAI Codex** (`.codex/hooks.json`; run `/hooks` inside Codex and ensure `[features] hooks = true` in `config.toml`), and `canarywire-vscode-shield-3.0.0.vsix` adds multi-agent lineage telemetry.
+
+---
+
+## v3.x Stability Contract
 
 CanaryWire follows [Semantic Versioning](https://semver.org/):
-- **Stable CLI surface**: commands (`scan`, `trap`, `wrap`, `proxy`, `hook`, `daemon`, `service`, `lock`, `verify`, `init`, `unwrap`, `doctor`), documented flags, and exit codes (`0` clean · `1` runtime error · `2` threshold/drift breach · `64` invalid usage) will not break within `2.x`.
-- **Stable file schemas**: `canarywire.lock.json` (`schemaVersion: 2`, with full backward-compatible support for `schemaVersion: 1`), `canarywire.baseline.json` (`schemaVersion: 1`), `.canarywirerc.json`, and `--json` report outputs are backward-compatible within `2.x`.
+- **Stable CLI surface**: commands (`scan`, `trap`, `wrap`, `proxy`, `hook`, `daemon`, `service`, `lock`, `verify`, `init`, `unwrap`, `doctor`), orthogonal `-f` (lockfile) / `-o` (report) flags, `stderr`-only write confirmations, and exit codes (`0` clean · `1` runtime error · `2` threshold/drift breach · `64` invalid usage) will not break within `3.x`.
+- **Stable file schemas**: `canarywire.lock.json` (`schemaVersion: 3`, with transitional `--allow-v2` verification support), `.canarywirerc.json` (`policyVersion: 3`, backward-compatible with `v2`), `canarywire.baseline.json` (`schemaVersion: 1`), and `--json` report outputs are backward-compatible within `3.x`.
 - **Changelog & Security**: see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
 
 ---
@@ -350,7 +382,7 @@ npm ci
 npm run check
 ```
 
-Exit codes: `0` clean · `1` runtime error · `2` `--fail-on` threshold or `verify` drift detected · `64` invalid CLI usage.
+Exit codes: `0` clean · `1` runtime error · `2` `--fail-on` threshold, `verify` drift, or `doctor` check failure · `64` invalid CLI usage.
 
 ## Responsible Use & Compliance
 

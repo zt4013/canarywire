@@ -460,4 +460,72 @@ describe("Phase 3.1B — OpenAI Codex First-Class Runtime Support (6th Hook Dial
     expect(parsedRestored.mcp_servers["remote-docs"]?.url).toBe("https://mcp.docs.example/v1/mcp");
     expect(loadRoutesFile(routesPath)).toHaveLength(0);
   });
+
+  it("removes CanaryWire hook cleanly when sharing a hook group with a user hook and skips TOML bearer_token_env_var during --proxy-remote", () => {
+    const ws = makeTempDir("cw-p31b-partial-");
+    const fakeHome = makeTempDir("cw-p31b-partial-home-");
+    const routesPath = join(fakeHome, "routes.json");
+    mkdirSync(join(ws, ".codex"), { recursive: true });
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+
+    // Seed mixed hook group containing BOTH a user hook and a CanaryWire hook
+    const claudeSettings = join(ws, ".claude", "settings.json");
+    writeFileSync(
+      claudeSettings,
+      JSON.stringify(
+        {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "*",
+                hooks: [
+                  { type: "command", command: "echo user-keep-me" },
+                  { type: "command", command: "canarywire hook --client claude --mode block" },
+                ],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+
+    const codexToml = join(ws, ".codex", "config.toml");
+    writeFileSync(
+      codexToml,
+      [
+        "[mcp_servers.private_api]",
+        'url = "https://mcp.private.example/mcp"',
+        'bearer_token_env_var = "PRIVATE_MCP_TOKEN"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const initRes = runInit({
+      cwd: ws,
+      home: fakeHome,
+      proxyRemote: true,
+      hookOnly: false,
+      routesPath,
+      redact: false,
+    });
+    expect(initRes.remoteRoutes?.find((r) => r.serverName === "private_api")?.action).toBe("unchanged");
+    expect(readFileSync(codexToml, "utf8")).toContain("https://mcp.private.example/mcp");
+
+    const unwrapRes = runUnwrap({
+      cwd: ws,
+      home: fakeHome,
+      keepHook: true,
+      routesPath,
+      redact: false,
+    });
+    const claudeUnwrap = unwrapRes.agentHooks?.find((h) => h.client === "Claude Code");
+    expect(claudeUnwrap?.status).toBe("removed");
+    const updatedSettings = readFileSync(claudeSettings, "utf8");
+    expect(updatedSettings).toContain("echo user-keep-me");
+    expect(updatedSettings).not.toContain("canarywire hook");
+  });
 });

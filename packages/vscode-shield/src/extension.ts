@@ -37,13 +37,18 @@ const ACTION_DENY = "Deny";
 
 let activeClient: LiveShieldClient | undefined;
 
+let cachedCliLauncherPrefix: string | undefined;
+
 function resolveCliLauncherPrefix(): string {
+  if (cachedCliLauncherPrefix !== undefined) return cachedCliLauncherPrefix;
   const probe = spawnSync(process.platform === "win32" ? "where" : "which", ["canarywire"], {
     stdio: "ignore",
     shell: false,
     windowsHide: true,
+    timeout: 1500,
   });
-  return probe.status === 0 ? "canarywire" : "npx -y canarywire@latest";
+  cachedCliLauncherPrefix = probe.status === 0 ? "canarywire" : "npx -y canarywire@latest";
+  return cachedCliLauncherPrefix;
 }
 
 function mapChoiceToDecision(choice: string | undefined): ShieldApprovalDecision | undefined {

@@ -22,7 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Eliminates internal `node_modules/tsup/dist/cli-default.js` coupling in favor of official programmatic `tsup` `build()`, fixes ZIP archive timestamps (`SOURCE_DATE_EPOCH` / deterministic UTC epoch) for byte-for-byte identical `.vsix` builds, and upgrades `packages/vscode-shield` to `3.0.0` with multi-agent lineage taint badges (`TAINTED (1 root + N subagents)`), semantic judge block details, and local `canarywire` PATH detection.
 
 ### Breaking Changes
-- **Lockfile `schemaVersion: 1` removed; `schemaVersion: 3` is now default**: `canarywire lock` writes `schemaVersion: 3`. `canarywire verify` rejects `schemaVersion: 1` and prompts upgrading `schemaVersion: 2` (`canarywire lock --sign`), while offering a transitional `--allow-v2` flag (and `allow-v2: true` in `action.yml`).
+- **Lockfile `schemaVersion: 1` removed; `schemaVersion: 3` is now default**: `canarywire lock` writes `schemaVersion: 3`. `canarywire verify` rejects `schemaVersion: 1` and prompts upgrading `schemaVersion: 2` (`canarywire lock --sign`), while offering a transitional `--allow-v2` flag (and `allow-v2: "true"` in `action.yml`).
 - **Orthogonal `-f, --lockfile` vs `-o, --out` CLI contract & pure `stdout`**: Across all 12 commands, `-f, --lockfile` exclusively specifies the lockfile path (including `canarywire lock -f <path>`), while `-o, --out` exclusively writes command reports (JSON, SARIF, HTML, or text) and prints `Wrote <label>: <path>` exclusively to **`stderr`**. Mutually exclusive flags (e.g. `scan --wall-of-shame --demo`, `init --hook-only --wrap-only`, `lock --live --no-live`) fail fast with exit code `64`.
 
 ## [2.2.0] - 2026-12-27

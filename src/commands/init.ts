@@ -151,6 +151,7 @@ export interface HookActionRecord {
   status: "installed" | "updated" | "removed" | "not-installed" | "skipped";
   path?: string;
   reason?: string;
+  applied?: boolean;
 }
 
 export interface InitReport {
@@ -377,7 +378,7 @@ function installPreCommitHook(
     }
   }
 
-  return { status, path: display(hookPath) };
+  return { status, path: display(hookPath), applied: !dryRun };
 }
 
 function removePreCommitHook(cwd: string, dryRun: boolean, display: (p: string) => string): HookActionRecord {
@@ -406,7 +407,7 @@ function removePreCommitHook(cwd: string, dryRun: boolean, display: (p: string) 
       writeFileSync(hookPath, remaining + "\n", "utf8");
     }
   }
-  return { status: "removed", path: display(hookPath) };
+  return { status: "removed", path: display(hookPath), applied: !dryRun };
 }
 
 const DAEMON_ROUTE_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/mcp\/([^/?#]+)/i;
@@ -512,19 +513,24 @@ function removeClaudeHooksFile(
   for (const evName of ["PreToolUse", "PostToolUse"]) {
     const list = hooksObj[evName];
     if (!Array.isArray(list)) continue;
+    let eventChanged = false;
     const filtered = list.filter((entry) => {
       if (!isObject(entry)) return true;
-      if (isCanaryWireHookCommand(entry["command"])) return false;
+      if (isCanaryWireHookCommand(entry["command"])) {
+        eventChanged = true;
+        return false;
+      }
       if (Array.isArray(entry["hooks"])) {
         const inner = entry["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
         if (inner.length !== entry["hooks"].length) {
+          eventChanged = true;
           if (inner.length === 0) return false;
           entry["hooks"] = inner;
         }
       }
       return true;
     });
-    if (filtered.length !== list.length) {
+    if (eventChanged || filtered.length !== list.length) {
       removedEvents.push(evName);
       if (filtered.length === 0) delete hooksObj[evName];
       else hooksObj[evName] = filtered;
@@ -738,19 +744,24 @@ function removeGeminiHooksFile(
   for (const evName of ["BeforeTool", "AfterTool"]) {
     const list = hooksObj[evName];
     if (!Array.isArray(list)) continue;
+    let eventChanged = false;
     const filtered = list.filter((entry) => {
       if (!isObject(entry)) return true;
-      if (isCanaryWireHookCommand(entry["command"])) return false;
+      if (isCanaryWireHookCommand(entry["command"])) {
+        eventChanged = true;
+        return false;
+      }
       if (Array.isArray(entry["hooks"])) {
         const inner = entry["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
         if (inner.length !== entry["hooks"].length) {
+          eventChanged = true;
           if (inner.length === 0) return false;
           entry["hooks"] = inner;
         }
       }
       return true;
     });
-    if (filtered.length !== list.length) {
+    if (eventChanged || filtered.length !== list.length) {
       removedEvents.push(evName);
       if (filtered.length === 0) delete hooksObj[evName];
       else hooksObj[evName] = filtered;
@@ -984,16 +995,18 @@ function removeAntigravityHooksFile(
     for (const evName of ["PreToolUse", "PostToolUse"]) {
       const list = nextSpec[evName];
       if (!Array.isArray(list)) continue;
+      let eventChanged = false;
       const filtered = list.filter((group) => {
         if (!isObject(group) || !Array.isArray(group["hooks"])) return true;
         const inner = group["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
         if (inner.length !== group["hooks"].length) {
+          eventChanged = true;
           if (inner.length === 0) return false;
           group["hooks"] = inner;
         }
         return true;
       });
-      if (filtered.length !== list.length) {
+      if (eventChanged || filtered.length !== list.length) {
         removedEvents.add(evName);
         specChanged = true;
         if (filtered.length === 0) delete nextSpec[evName];
@@ -1121,19 +1134,24 @@ function removeCodexHooksFile(
   for (const evName of ["PreToolUse", "PostToolUse", "UserPromptSubmit"]) {
     const list = hooksObj[evName];
     if (!Array.isArray(list)) continue;
+    let eventChanged = false;
     const filtered = list.filter((entry) => {
       if (!isObject(entry)) return true;
-      if (isCanaryWireHookCommand(entry["command"])) return false;
+      if (isCanaryWireHookCommand(entry["command"])) {
+        eventChanged = true;
+        return false;
+      }
       if (Array.isArray(entry["hooks"])) {
         const inner = entry["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
         if (inner.length !== entry["hooks"].length) {
+          eventChanged = true;
           if (inner.length === 0) return false;
           entry["hooks"] = inner;
         }
       }
       return true;
     });
-    if (filtered.length !== list.length) {
+    if (eventChanged || filtered.length !== list.length) {
       removedEvents.push(evName);
       if (filtered.length === 0) delete hooksObj[evName];
       else hooksObj[evName] = filtered;
@@ -1438,6 +1456,18 @@ function transformTomlConfigFile(
             });
             continue;
           }
+          // Avoid silently dropping Codex env-based auth fields during --proxy-remote rewrite
+          if (entry["bearer_token_env_var"] !== undefined || entry["env_http_headers"] !== undefined) {
+            opts.remoteRouteResults?.push({
+              slug: sanitizeRouteSlug(name),
+              serverName: name,
+              configPath: shownPath,
+              upstreamUrl: remoteField.url,
+              localUrl: remoteField.url,
+              action: "unchanged",
+            });
+            continue;
+          }
           const slug = sanitizeRouteSlug(name);
           const localUrl = `http://127.0.0.1:${daemonPort}/mcp/${slug}`;
           const rawHeaders = isObject(entry["headers"])
@@ -1667,6 +1697,23 @@ function transformConfigFile(
 
   const containers = collectServerContainers(parsed);
   const changed: string[] = [];
+  const pendingRoutes: Array<
+    | {
+        op: "upsert";
+        slug: string;
+        upstreamUrl: string;
+        headers?: Record<string, string>;
+        serverName: string;
+        localUrl: string;
+      }
+    | {
+        op: "remove";
+        slug: string;
+        upstreamUrl: string;
+        serverName: string;
+        localUrl: string;
+      }
+  > = [];
   let alreadyWrapped = 0;
   const routesPath = opts.routesPath ?? defaultRoutesPath();
   const daemonPort = opts.daemonPort ?? 8788;
@@ -1698,6 +1745,18 @@ function transformConfigFile(
             });
             continue;
           }
+          // Avoid silently dropping Codex env-based auth fields during --proxy-remote rewrite
+          if (entry["bearer_token_env_var"] !== undefined || entry["env_http_headers"] !== undefined) {
+            opts.remoteRouteResults?.push({
+              slug: sanitizeRouteSlug(name),
+              serverName: name,
+              configPath: shownPath,
+              upstreamUrl: remoteField.url,
+              localUrl: remoteField.url,
+              action: "unchanged",
+            });
+            continue;
+          }
           const slug = sanitizeRouteSlug(name);
           const localUrl = `http://127.0.0.1:${daemonPort}/mcp/${slug}`;
           const headers = isObject(entry["headers"])
@@ -1705,19 +1764,14 @@ function transformConfigFile(
                 Object.entries(entry["headers"]).filter((kv): kv is [string, string] => typeof kv[1] === "string"),
               )
             : undefined;
-          if (!opts.dryRun) {
-            upsertRoute(
-              {
-                slug,
-                upstreamUrl: remoteField.url,
-                ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
-                mode: opts.mode,
-                client,
-                sourceConfig: filePath,
-              },
-              routesPath,
-            );
-          }
+          pendingRoutes.push({
+            op: "upsert",
+            slug,
+            upstreamUrl: remoteField.url,
+            headers,
+            serverName: name,
+            localUrl,
+          });
           entry[remoteField.key] = localUrl;
           changed.push(name);
           opts.remoteRouteResults?.push({
@@ -1736,9 +1790,13 @@ function transformConfigFile(
           if (!routeRec) continue;
           entry[remoteField.key] = routeRec.upstreamUrl;
           changed.push(name);
-          if (!opts.dryRun) {
-            removeRoute(slug, routesPath);
-          }
+          pendingRoutes.push({
+            op: "remove",
+            slug,
+            upstreamUrl: routeRec.upstreamUrl,
+            serverName: name,
+            localUrl: remoteField.url,
+          });
           opts.remoteRouteResults?.push({
             slug,
             serverName: name,
@@ -1795,6 +1853,23 @@ function transformConfigFile(
       backupShown = opts.display(backupFile);
     }
     writeFileSync(filePath, JSON.stringify(parsed, null, 2) + "\n", "utf8");
+    for (const pr of pendingRoutes) {
+      if (pr.op === "upsert") {
+        upsertRoute(
+          {
+            slug: pr.slug,
+            upstreamUrl: pr.upstreamUrl,
+            ...(pr.headers && Object.keys(pr.headers).length > 0 ? { headers: pr.headers } : {}),
+            mode: opts.mode,
+            client,
+            sourceConfig: filePath,
+          },
+          routesPath,
+        );
+      } else {
+        removeRoute(pr.slug, routesPath);
+      }
+    }
   } else if (direction === "wrap" && !existsSync(backupFile)) {
     backupShown = opts.display(backupFile);
   }

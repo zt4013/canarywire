@@ -1718,6 +1718,11 @@ async function main(argv: string[]): Promise<number> {
           },
     );
 
+  if (values["update-baseline"] && values.out) {
+      process.stderr.write("Error: --update-baseline cannot be combined with -o/--out.\n");
+      return 64;
+    }
+
     if (values["update-baseline"]) {
       const baseDir = resolveScanBaseDir(target, demoHome ?? cwd);
       const outBaseline = values.baseline
@@ -1729,7 +1734,7 @@ async function main(argv: string[]): Promise<number> {
         home: demoHome ?? homedir(),
       });
       const writtenPath = writeBaselineFile(outBaseline, baseline);
-      process.stdout.write(`Wrote baseline (${baseline.entries.length} finding(s)): ${writtenPath}\n`);
+      process.stderr.write(`Wrote baseline (${baseline.entries.length} finding(s)): ${writtenPath}\n`);
       return 0;
     }
 

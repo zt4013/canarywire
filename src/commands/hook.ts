@@ -22,7 +22,7 @@ import { inspectToolPathAccess } from "../core/path-guard";
 import { discoverConfigPath, evaluateConditionalRules, loadConfigFile } from "../core/policy";
 import type { PolicyConditionalRule, RuntimePolicyConfig } from "../core/policy";
 import { inspectShellCommand } from "../core/shell-guard";
-import { findSensitivePathInValue } from "../core/taint";
+import { findSensitivePathInValue, SessionTaintTracker } from "../core/taint";
 import { BlindTaintSessionStore } from "../core/taint-store";
 import { SEVERITY_ORDER } from "../core/types";
 import { scanUnicode } from "../core/unicode";
@@ -292,6 +292,7 @@ export async function evaluateHookEvent(
       findSensitivePathInValue(event.toolInput);
 
     let postUserGoal: string | undefined;
+    let postDaemonActive = false;
     if (taintEnabled && event.responseTexts.length > 0) {
       const daemonObs = await daemonClient.observeHookTaint({
         sessionId: event.sessionId,
@@ -310,6 +311,7 @@ export async function evaluateHookEvent(
       });
 
       if (daemonObs.ok) {
+        postDaemonActive = true;
         resolvedLineage = daemonObs.lineage;
         latestTaintSummary = daemonObs.summary;
         postUserGoal = daemonObs.userGoal;
@@ -403,11 +405,38 @@ export async function evaluateHookEvent(
         opts.userGoal ??
         postUserGoal ??
         blindGoalStore.getGoal(event.sessionId, resolvedLineage?.ancestors ?? []);
+      const lineageIds = [event.sessionId, ...(resolvedLineage?.ancestors ?? [])];
+      let judgeResponseText = combinedOutput;
+      let postTracker: SessionTaintTracker | undefined;
+      if (taintEnabled && sensitivePath) {
+        postTracker = new SessionTaintTracker();
+        postTracker.observeResponseTexts(
+          { toolName: event.toolName, sensitivePath },
+          event.responseTexts,
+        );
+      }
+      let daemonScrubbed = false;
+      if (postDaemonActive && latestTaintSummary?.tainted) {
+        const sc = await daemonClient.scrubHookTaintText({
+          sessionId: event.sessionId,
+          ancestors: resolvedLineage?.ancestors ?? [],
+          text: judgeResponseText,
+        });
+        if (sc.ok) {
+          judgeResponseText = sc.scrubbed;
+          daemonScrubbed = true;
+        }
+      }
       postJudgeResult = await judge.evaluate({
         phase: "post",
         toolName: event.toolName,
-        responseText: combinedOutput,
+        responseText: judgeResponseText,
         taintSummary: latestTaintSummary,
+        taintTracker: postTracker,
+        customScrubber:
+          taintEnabled && latestTaintSummary?.tainted && !daemonScrubbed
+            ? (s) => blindStore.scrubTextAcrossLineage(lineageIds, s)
+            : undefined,
         dlpPatterns: opts.dlpPatterns,
         userGoal: effectiveGoal,
         cwd: effectiveCwd,
@@ -681,13 +710,45 @@ export async function evaluateHookEvent(
       opts.userGoal ??
       daemonCheck.userGoal ??
       blindGoalStore.getGoal(event.sessionId, resolvedLineage?.ancestors ?? []);
+    const lineageIds = [event.sessionId, ...(resolvedLineage?.ancestors ?? [])];
+    let preToolInput: unknown = event.toolInput;
+    let preShellCmd: string | undefined = event.shellCommand;
+    let preDaemonScrubbed = false;
+    if (daemonCheck.ok && latestTaintSummary?.tainted) {
+      const serialized = JSON.stringify({
+        toolInput: event.toolInput,
+        shellCommand: event.shellCommand,
+      });
+      const sc = await daemonClient.scrubHookTaintText({
+        sessionId: event.sessionId,
+        ancestors: resolvedLineage?.ancestors ?? [],
+        text: serialized,
+      });
+      if (sc.ok) {
+        preDaemonScrubbed = true;
+        if (sc.replacedCount > 0) {
+          try {
+            const parsed = JSON.parse(sc.scrubbed) as { toolInput?: unknown; shellCommand?: string };
+            preToolInput = parsed.toolInput;
+            preShellCmd = parsed.shellCommand;
+          } catch {
+            preToolInput = sc.scrubbed;
+            preShellCmd = undefined;
+          }
+        }
+      }
+    }
     preJudgeResult = await judge.evaluate({
       phase: "pre",
       toolName: event.toolName,
-      toolInput: event.toolInput,
+      toolInput: preToolInput,
       targetPaths: event.targetPaths,
-      shellCommand: event.shellCommand,
+      shellCommand: preShellCmd,
       taintSummary: latestTaintSummary,
+      customScrubber:
+        taintEnabled && latestTaintSummary?.tainted && !preDaemonScrubbed
+          ? (s) => blindStore.scrubTextAcrossLineage(lineageIds, s)
+          : undefined,
       dlpPatterns: opts.dlpPatterns,
       userGoal: effectiveGoal,
       cwd: effectiveCwd,

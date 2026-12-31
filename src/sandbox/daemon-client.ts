@@ -319,6 +319,47 @@ export class DaemonClient {
   }
 
   /**
+   * Ask the local daemon to scrub raw tainted values in RAM before sending a snippet
+   * to the Local Semantic Intent Judge (`hook` subprocesses never hold ancestor raw values).
+   */
+  async scrubHookTaintText(req: {
+    sessionId: string;
+    ancestors?: string[];
+    text: string;
+  }): Promise<{ ok: boolean; scrubbed: string; replacedCount: number }> {
+    const target = this.resolveTarget();
+    if (!target) return { ok: false, scrubbed: req.text, replacedCount: 0 };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1000);
+    try {
+      const res = await fetch(`${target.url}/api/hook/taint/scrub`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CanaryWire-Token": target.token,
+        },
+        body: JSON.stringify(req),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, scrubbed: req.text, replacedCount: 0 };
+      }
+      const data = (await res.json()) as { scrubbed?: unknown; replacedCount?: unknown };
+      return {
+        ok: true,
+        scrubbed: typeof data.scrubbed === "string" ? data.scrubbed : req.text,
+        replacedCount: typeof data.replacedCount === "number" ? data.replacedCount : 0,
+      };
+    } catch {
+      return { ok: false, scrubbed: req.text, replacedCount: 0 };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * Store the DLP-scrubbed current user prompt anchor in daemon RAM so subsequent
    * PreToolUse calls (and spawned subagents) can evaluate semantic goal alignment.
    */

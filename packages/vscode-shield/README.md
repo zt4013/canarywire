@@ -6,36 +6,36 @@
 - **Live Taint & Threat Status Bar**:
   - `$(shield) CanaryWire: Offline` — click to launch `canarywire daemon`, install zero-sudo login autostart (`canarywire service install`), or run `init --all-guards`.
   - `$(shield) CanaryWire: CLEAN` — active MCP/hook session count, mounted `/mcp/<slug>` routes, and blocked threat tally.
-  - `$(flame) CanaryWire: TAINTED (N)` — turns red immediately when any MCP tool or native agent hook reads sensitive credentials, arming cross-tool & split-exfil taint tracking.
+  - `$(flame) CanaryWire: TAINTED (1 root + N subagents)` — turns red immediately when any MCP tool or native agent hook reads sensitive credentials, surfacing multi-agent lineage taint propagation and semantic intent judge block details in the tooltip.
   - `$(bell-dot) CanaryWire: N APPROVALS` — pulses warning/error color whenever `--mode prompt` pauses an AI tool call.
 - **In-Editor Approval Prompts**: Approve (`Allow Once`, `Allow Tool (Session)`) or `Deny` paused tool/shell calls directly inside your IDE notification toast or QuickPick menu (`CanaryWire: Open Live Shield Control Menu`) without switching to a browser tab.
-- **Featherweight (`13.7 KB` CJS bundle, `34.0 KB` `.vsix` with `128×128` icon, 0 runtime npm dependencies, VS Code `^1.82.0`)**.
+- **Local CLI Discovery & Reproducible Packaging**: Detects local `canarywire` binaries on `PATH` for offline launch actions and ships as a **byte-for-byte reproducible `.vsix`** (`14.58 KB` CJS bundle, `36.55 KB` `.vsix` with `128×128` icon, 0 runtime npm dependencies, VS Code `^1.82.0`).
 
 ---
 
 ## Download or Build (`.vsix`)
 
-Prebuilt `canarywire-vscode-shield-2.2.0.vsix` (`34.0 KB`) is attached to [GitHub Releases](https://github.com/zt4013/canarywire/releases/latest), or build locally from the repository root:
+Prebuilt `canarywire-vscode-shield-3.0.0.vsix` (`36.55 KB`) is attached to [GitHub Releases](https://github.com/zt4013/canarywire/releases/latest), or build locally from the repository root:
 
 ```bash
 npm ci
 npm run build:vscode
 ```
 
-This produces `packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix`. Install it in one command into any VS Code-compatible AI IDE:
+This produces `packages/vscode-shield/canarywire-vscode-shield-3.0.0.vsix` (deterministic archive timestamps via `SOURCE_DATE_EPOCH`). Install it in one command into any VS Code-compatible AI IDE:
 
 ```bash
 # VS Code
-code --install-extension packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix
+code --install-extension packages/vscode-shield/canarywire-vscode-shield-3.0.0.vsix
 
 # Cursor
-cursor --install-extension packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix
+cursor --install-extension packages/vscode-shield/canarywire-vscode-shield-3.0.0.vsix
 
 # Windsurf
-windsurf --install-extension packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix
+windsurf --install-extension packages/vscode-shield/canarywire-vscode-shield-3.0.0.vsix
 
 # Antigravity IDE
-agy --install-extension packages/vscode-shield/canarywire-vscode-shield-2.2.0.vsix
+agy --install-extension packages/vscode-shield/canarywire-vscode-shield-3.0.0.vsix
 ```
 
 Or open the Extensions pane (`Ctrl+Shift+X` / `Cmd+Shift+X`) -> **`...` menu** -> **Install from VSIX...**.

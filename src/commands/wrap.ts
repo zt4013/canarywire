@@ -205,15 +205,16 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
     strictestWrapMode(opts.mode ?? "block", inheritedOrRoleCeiling?.mode) ?? (opts.mode ?? "block");
   const requestedDomains = (opts.allowedDomains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean);
   const deniedDomainSet = new Set(
-    (inheritedOrRoleCeiling?.deniedDomains ?? opts.runtimePolicy?.deniedDomains ?? [])
+    [...(inheritedOrRoleCeiling?.deniedDomains ?? []), ...(opts.runtimePolicy?.deniedDomains ?? [])]
       .map((d) => d.trim().toLowerCase().replace(/^\*\./, ""))
       .filter(Boolean),
   );
-  const allowedDomains = (
-    inheritedOrRoleCeiling?.allowedDomains !== undefined
-      ? requestedDomains.filter((d) => inheritedOrRoleCeiling.allowedDomains!.includes(d))
-      : requestedDomains
-  ).filter((d) => !deniedDomainSet.has(d));
+  const baseAllowed = opts.runtimePolicy?.allowedDomains?.map((d) => d.trim().toLowerCase()).filter(Boolean);
+  const ceilingAllowed = inheritedOrRoleCeiling?.allowedDomains?.map((d) => d.trim().toLowerCase()).filter(Boolean);
+  const allowedDomains = requestedDomains
+    .filter((d) => (ceilingAllowed !== undefined ? ceilingAllowed.includes(d) : true))
+    .filter((d) => (baseAllowed !== undefined ? baseAllowed.includes(d) : true))
+    .filter((d) => !deniedDomainSet.has(d));
 
   const lineageSummary: LineageSummary = {
     sessionId,

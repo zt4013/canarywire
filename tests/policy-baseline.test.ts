@@ -190,7 +190,8 @@ describe("baseline generation, line-shift stability, and CLI E2E", () => {
       { cwd: dir, encoding: "utf8" },
     );
     expect(updateRes.status).toBe(0);
-    expect(updateRes.stdout).toContain("Wrote baseline");
+    expect(updateRes.stdout).toBe("");
+    expect(updateRes.stderr).toContain("Wrote baseline");
     expect(existsSync(baselinePath)).toBe(true);
 
     // Ensure raw secret NEVER appears in baseline file

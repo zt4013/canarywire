@@ -5,7 +5,10 @@
  *
  * Produces:
  *   - packages/vscode-shield/out/extension.js
- *   - packages/vscode-shield/canarywire-vscode-shield-<version>.vsix (~34.0 KB)
+ *   - packages/vscode-shield/canarywire-vscode-shield-<version>.vsix (~36.5 KB)
+ *
+ * Supports optional `--out-dir <dir>` to build into an isolated directory
+ * (used by tests to avoid racing on the shared workspace `out/` directory).
  *
  * Compatible out of the box with VS Code, Cursor, Windsurf, and Antigravity IDE
  * without pulling `@vscode/vsce` or extra npm dependencies into the repository.
@@ -18,16 +21,23 @@ import { build } from "tsup";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const extDir = join(root, "packages", "vscode-shield");
-const outDir = join(extDir, "out");
+const outDirFlagIdx = process.argv.indexOf("--out-dir");
+const customOutRoot =
+  outDirFlagIdx >= 0 && process.argv[outDirFlagIdx + 1]
+    ? resolve(process.argv[outDirFlagIdx + 1])
+    : undefined;
+const outDir = customOutRoot ? join(customOutRoot, "out") : join(extDir, "out");
+const vsixOutDir = customOutRoot ?? extDir;
 const pkg = JSON.parse(readFileSync(join(extDir, "package.json"), "utf8"));
 
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
+mkdirSync(vsixOutDir, { recursive: true });
 
 // Remove stale versioned .vsix artifacts so only the current version remains
-for (const entry of readdirSync(extDir)) {
+for (const entry of readdirSync(vsixOutDir)) {
   if (entry.startsWith(`${pkg.name}-`) && entry.endsWith(".vsix") && entry !== `${pkg.name}-${pkg.version}.vsix`) {
-    rmSync(join(extDir, entry), { force: true });
+    rmSync(join(vsixOutDir, entry), { force: true });
   }
 }
 
@@ -236,7 +246,7 @@ function buildZipArchive(entries) {
 }
 
 const vsixName = `${pkg.name}-${pkg.version}.vsix`;
-const vsixPath = join(extDir, vsixName);
+const vsixPath = join(vsixOutDir, vsixName);
 const archiveEntries = [
   { name: "[Content_Types].xml", data: contentTypesXml },
   { name: "extension.vsixmanifest", data: vsixManifestXml },

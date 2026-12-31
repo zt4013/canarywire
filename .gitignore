@@ -15,3 +15,7 @@ X_ARTICLE_*.md
 packages/vscode-shield/out/
 *.vsix
 canarywire-*.zip
+.env*
+*.sarif
+canarywire-report*.html
+coverage/

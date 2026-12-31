@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
@@ -88,6 +88,8 @@ export interface IntentJudgeEvaluateInput {
   taintTracker?: SessionTaintTracker;
   /** Optional raw tainted values to scrub into placeholders when no tracker instance is passed. */
   extraTaintedValues?: Array<{ value: string; sourceLabel: string }>;
+  /** Optional custom scrubber (e.g. blind HMAC shingle scrubber or daemon RAM scrubber). */
+  customScrubber?: (text: string) => { scrubbed: string; replacedCount: number };
   dlpPatterns?: DlpCustomPattern[];
   userGoal?: string;
   cwd?: string;
@@ -466,6 +468,7 @@ export function scrubForLocalJudge(opts: {
   responseText?: string;
   taintTracker?: SessionTaintTracker;
   extraTaintedValues?: Array<{ value: string; sourceLabel: string }>;
+  customScrubber?: (text: string) => { scrubbed: string; replacedCount: number };
   dlpPatterns?: DlpCustomPattern[];
   maxInputChars?: number;
 }): { scrubbedText: string; dlpRedactedCount: number; taintScrubbedCount: number } {
@@ -480,36 +483,95 @@ export function scrubForLocalJudge(opts: {
     customPatterns: opts.dlpPatterns,
   });
 
-  let text = typeof redacted === "string" ? redacted : JSON.stringify(redacted);
+  // Step 2: Scrub raw tainted secrets deeply BEFORE JSON.stringify so secrets containing
+  // quotes, backslashes, or newlines are caught prior to JSON escaping.
   let taintScrubbedCount = 0;
+  const scrubStringLeaf = (value: string): string => {
+    let s = value;
+    if (opts.taintTracker) {
+      const res = opts.taintTracker.scrubTaintedValues(s);
+      s = res.scrubbed;
+      taintScrubbedCount += res.replacedCount;
+    }
+    if (opts.extraTaintedValues && opts.extraTaintedValues.length > 0) {
+      const ordered = [...opts.extraTaintedValues].sort((a, b) => b.value.length - a.value.length);
+      for (const item of ordered) {
+        if (!item.value || item.value.length < 6) continue;
+        const safeLabel = item.sourceLabel.replace(/[<>[\]\r\n]/g, "").slice(0, 64);
+        const placeholder = `<TAINTED_VALUE:source=${safeLabel}>`;
+        const b64 = Buffer.from(item.value, "utf8").toString("base64").replace(/=+$/, "");
+        const b64u = b64.replace(/\+/g, "-").replace(/\//g, "_");
+        const hex = Buffer.from(item.value, "utf8").toString("hex");
+        const urlEnc = encodeURIComponent(item.value);
+        for (const form of [item.value, b64, b64u, hex, urlEnc]) {
+          if (form.length >= 6 && s.includes(form)) {
+            const parts = s.split(form);
+            taintScrubbedCount += parts.length - 1;
+            s = parts.join(placeholder);
+          }
+        }
+      }
+    }
+    if (opts.customScrubber) {
+      const res = opts.customScrubber(s);
+      s = res.scrubbed;
+      taintScrubbedCount += res.replacedCount;
+    }
+    return s;
+  };
 
-  // Step 2: Replace in-memory raw tainted secrets with semantic source placeholders
+  const scrubDeep = (val: unknown): unknown => {
+    if (typeof val === "string") return scrubStringLeaf(val);
+    if (Array.isArray(val)) return val.map(scrubDeep);
+    if (val && typeof val === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[scrubStringLeaf(k)] = scrubDeep(v);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  const scrubbedObj = scrubDeep(redacted);
+  let text = typeof scrubbedObj === "string" ? scrubbedObj : JSON.stringify(scrubbedObj);
+
+  // Secondary pass on serialized text for any boundary-spanning encoded token
   if (opts.taintTracker) {
     const res = opts.taintTracker.scrubTaintedValues(text);
     text = res.scrubbed;
     taintScrubbedCount += res.replacedCount;
   }
 
-  if (opts.extraTaintedValues && opts.extraTaintedValues.length > 0) {
-    const ordered = [...opts.extraTaintedValues].sort((a, b) => b.value.length - a.value.length);
-    for (const item of ordered) {
-      if (!item.value || item.value.length < 6) continue;
-      const safeLabel = item.sourceLabel.replace(/[<>[\]\r\n]/g, "").slice(0, 64);
-      const placeholder = `<TAINTED_VALUE:source=${safeLabel}>`;
-      const b64 = Buffer.from(item.value, "utf8").toString("base64").replace(/=+$/, "");
-      const hex = Buffer.from(item.value, "utf8").toString("hex");
-      for (const form of [item.value, b64, hex]) {
-        if (form.length >= 6 && text.includes(form)) {
-          const parts = text.split(form);
-          taintScrubbedCount += parts.length - 1;
-          text = parts.join(placeholder);
-        }
+  if (text.length > maxChars) {
+    // Preserve head, first Stage-1 post-anomaly match window (if beyond head), and tail
+    // so benign prefix padding cannot hide malicious directives from the Stage-2 judge.
+    let matchIndex = -1;
+    const headLen = Math.floor(maxChars * 0.4);
+    for (const re of POST_ANOMALY_PATTERNS) {
+      const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+      const probe = new RegExp(re.source, flags);
+      const m = probe.exec(text);
+      if (m && m.index >= headLen) {
+        matchIndex = m.index;
+        break;
       }
     }
-  }
-
-  if (text.length > maxChars) {
-    text = text.slice(0, maxChars) + "...[truncated]";
+    if (matchIndex >= 0) {
+      const midLen = Math.floor(maxChars * 0.4);
+      const tailLen = Math.max(0, maxChars - headLen - midLen);
+      const midStart = Math.max(headLen, Math.min(matchIndex - Math.floor(midLen * 0.25), text.length - midLen - tailLen));
+      const head = text.slice(0, headLen);
+      const mid = text.slice(midStart, midStart + midLen);
+      const tail = tailLen > 0 ? text.slice(text.length - tailLen) : "";
+      text = `${head}...[truncated]...${mid}${tail ? `...[truncated]...${tail}` : ""}`;
+    } else {
+      const keepHead = Math.floor(maxChars * 0.65);
+      const keepTail = Math.max(0, maxChars - keepHead);
+      text = keepTail > 0
+        ? `${text.slice(0, keepHead)}...[truncated]...${text.slice(text.length - keepTail)}`
+        : `${text.slice(0, maxChars)}...[truncated]`;
+    }
   }
 
   return {
@@ -756,6 +818,7 @@ export class LocalIntentJudge {
       responseText: input.responseText,
       taintTracker: input.taintTracker,
       extraTaintedValues: input.extraTaintedValues,
+      customScrubber: input.customScrubber,
       dlpPatterns: input.dlpPatterns,
       maxInputChars: resolved.maxInputChars,
     });
@@ -1055,10 +1118,18 @@ export class BlindGoalStore {
       delete data.sessions[oldest];
     }
     mkdirSync(this.sessionsDir, { recursive: true, mode: 0o700 });
-    writeFileSync(this.getFilePath(), JSON.stringify(data, null, 2) + "\n", {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    const target = this.getFilePath();
+    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      renameSync(tmp, target);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
   }
 
   recordGoal(sessionId: string, rawPrompt: string, nowMs = Date.now()): string {

@@ -737,7 +737,3 @@ export function collectControlPlaneRoutes(opts: {
   for (const e of entries) out[e.slug] = e;
   return out;
 }
-
-export function describeHookConfigFile(filePath: string): string {
-  return basename(dirname(filePath)) + "/" + basename(filePath);
-}
