@@ -768,6 +768,40 @@ export class SessionTaintTracker {
       sources: [...this.sources],
     };
   }
+
+  /**
+   * Replace any in-memory tainted secret values (verbatim, Base64, Base64URL, Hex,
+   * or URL-encoded) inside `text` with semantic placeholders such as
+   * `<TAINTED_VALUE:source=Read(.env)>` before handing context to a local semantic judge.
+   */
+  scrubTaintedValues(text: string): { scrubbed: string; replacedCount: number } {
+    if (!text || this.tokens.size === 0) return { scrubbed: text, replacedCount: 0 };
+    let out = text;
+    let replacedCount = 0;
+
+    // Replace longest tokens first to avoid partial overlap artifacts
+    const ordered = [...this.tokens.values()].sort((a, b) => b.raw.length - a.raw.length);
+    for (const tok of ordered) {
+      const safeLabel = tok.sourceLabel.replace(/[<>[\]\r\n]/g, "").slice(0, 64);
+      const placeholder = `<TAINTED_VALUE:source=${safeLabel}>`;
+      const forms: string[] = [tok.raw];
+      if (tok.base64.length >= 10) forms.push(tok.base64);
+      if (tok.base64url.length >= 10 && tok.base64url !== tok.base64) forms.push(tok.base64url);
+      if (tok.raw.length >= 10) forms.push(tok.hex);
+      const urlEnc = encodeURIComponent(tok.raw);
+      if (urlEnc !== tok.raw && urlEnc.length >= 10) forms.push(urlEnc);
+
+      for (const form of forms) {
+        if (form && out.includes(form)) {
+          const parts = out.split(form);
+          replacedCount += parts.length - 1;
+          out = parts.join(placeholder);
+        }
+      }
+    }
+
+    return { scrubbed: out, replacedCount };
+  }
 }
 
 /**

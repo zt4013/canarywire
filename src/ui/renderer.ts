@@ -582,6 +582,18 @@ export function renderInitReport(report: InitReport, opts: Pick<RenderOptions, "
   if (report.policyCreated) {
     lines.push(`${paint(`${g.dot} Policy file:`, ANSI.bold)} ${paint(sanitizeForTerminal(report.policyCreated), ANSI.cyan)}`);
   }
+  if (report.policyMigrated) {
+    lines.push(
+      `${paint(`${g.dot} Policy migrated (v3):`, ANSI.bold)} ${paint(sanitizeForTerminal(report.policyMigrated), ANSI.cyan)}`,
+    );
+  }
+  if (report.judgeConfigured) {
+    const jc = report.judgeConfigured;
+    const statusText = jc.enabled
+      ? `ENABLED (${jc.provider} @ ${jc.endpoint}, model=${jc.model}${jc.reachable === true ? ", ONLINE" : jc.reachable === false ? ", OFFLINE" : ""})`
+      : `DETECTED (${jc.provider} @ ${jc.endpoint}, model=${jc.model} — run \`canarywire init --with-judge\` to enable)`;
+    lines.push(`${paint(`${g.dot} Local intent judge:`, ANSI.bold)} ${paint(sanitizeForTerminal(statusText), ANSI.cyan)}`);
+  }
   if (report.baselineCreated) {
     lines.push(
       `${paint(`${g.dot} Baseline file:`, ANSI.bold)} ${paint(sanitizeForTerminal(report.baselineCreated.path), ANSI.cyan)} (${report.baselineCreated.entries} entry(s))`,

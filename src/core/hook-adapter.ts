@@ -30,7 +30,7 @@ export const HOOK_CONCRETE_CLIENTS: readonly HookConcreteClient[] = [
 
 export interface NormalizedHookEvent {
   client: HookConcreteClient;
-  phase: "pre" | "post";
+  phase: "pre" | "post" | "user-prompt";
   eventName: string;
   sessionId: string;
   /** Optional parent orchestrator session/conversation ID when invoked inside a subagent. */
@@ -41,6 +41,8 @@ export interface NormalizedHookEvent {
   parentToolUseId?: string;
   /** Optional subagent role or type name (e.g. "research", "Explore", "Codebase Researcher"). */
   agentRole?: string;
+  /** Captured user prompt text on UserPromptSubmit / beforeSubmitPrompt / pre_user_prompt hooks. */
+  userPrompt?: string;
   cwd?: string;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -83,6 +85,13 @@ function extractStringsDeep(value: unknown, out: string[], depth = 0): void {
     }
   }
 }
+
+const USER_PROMPT_EVENTS = new Set([
+  "userpromptsubmit",
+  "beforesubmitprompt",
+  "pre_user_prompt",
+  "beforeagent",
+]);
 
 const CURSOR_PRE_EVENTS = new Set([
   "beforeshellexecution",
@@ -304,9 +313,11 @@ export function normalizeHookInput(
     client = "claude";
   }
 
-  // Detect pre vs post phase
-  let phase: "pre" | "post" = "pre";
-  if (
+  // Detect pre vs post vs user-prompt phase
+  let phase: "pre" | "post" | "user-prompt" = "pre";
+  if (USER_PROMPT_EVENTS.has(lowerEvent)) {
+    phase = "user-prompt";
+  } else if (
     lowerEvent === "posttooluse" ||
     lowerEvent === "aftertool" ||
     WINDSURF_POST_EVENTS.has(lowerEvent) ||
@@ -319,6 +330,17 @@ export function normalizeHookInput(
   ) {
     phase = "post";
   }
+
+  const userPrompt =
+    phase === "user-prompt"
+      ? (typeof rec["prompt"] === "string" && rec["prompt"].trim()) ||
+        (typeof rec["user_prompt"] === "string" && rec["user_prompt"].trim()) ||
+        (typeof rec["userPrompt"] === "string" && rec["userPrompt"].trim()) ||
+        (typeof toolInfo?.["user_prompt"] === "string" && (toolInfo["user_prompt"] as string).trim()) ||
+        (typeof rec["message"] === "string" && rec["message"].trim()) ||
+        (typeof rec["text"] === "string" && rec["text"].trim()) ||
+        undefined
+      : undefined;
 
   const eventName =
     rawEvent ||
@@ -502,6 +524,7 @@ export function normalizeHookInput(
     ...(toolUseId ? { toolUseId } : {}),
     ...(parentToolUseId ? { parentToolUseId } : {}),
     ...(agentRole ? { agentRole } : {}),
+    ...(userPrompt ? { userPrompt } : {}),
     cwd,
     toolName,
     toolInput: rawInput,

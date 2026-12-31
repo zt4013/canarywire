@@ -3,6 +3,21 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseJsonc } from "../adapters/parsers";
 import type { WrapMode } from "../sandbox/stdio-firewall";
+import {
+  classifyToolCategories,
+  DEFAULT_JUDGE_MODEL,
+  DEFAULT_OLLAMA_ENDPOINT,
+  extractDomainsFromValue,
+  validateJudgeEndpoint,
+} from "./intent-judge";
+import type {
+  IntentJudgeConfig,
+  IntentJudgeOnEscalate,
+  IntentJudgeOnUnavailable,
+  IntentJudgeProvider,
+  IntentJudgeTrigger,
+  ToolCategory,
+} from "./intent-judge";
 import type { AgentRoleCapabilityProfile, LineagePolicyConfig, LineagePropagationMode } from "./lineage";
 import type { Finding, Severity, SuppressedFinding } from "./types";
 
@@ -64,7 +79,53 @@ export interface AlertsPolicyConfig {
   maxPerMinute?: number;
 }
 
+export type PolicyRuleAction = "allow" | "audit" | "prompt" | "judge" | "block";
+
+export interface PolicyRuleCondition {
+  tainted?: boolean;
+  toolName?: string[];
+  toolCategory?: ToolCategory[];
+  path?: string[];
+  domain?: string[];
+  agentRole?: string[];
+  phase?: "pre" | "post";
+  minDepth?: number;
+}
+
+export interface PolicyConditionalRule {
+  id: string;
+  when: PolicyRuleCondition;
+  then: PolicyRuleAction;
+  severity?: Severity;
+  reason?: string;
+  enabled?: boolean;
+}
+
+export interface ConditionalRuleEvalContext {
+  phase: "pre" | "post";
+  tainted: boolean;
+  toolName: string;
+  toolCategories?: readonly ToolCategory[];
+  toolInput?: unknown;
+  targetPaths?: readonly string[];
+  shellCommand?: string;
+  agentRole?: string;
+  lineageDepth?: number;
+  transport?: "hook" | "stdio" | "http-proxy";
+  cwd?: string;
+  home?: string;
+  platform?: NodeJS.Platform;
+}
+
+export interface ConditionalRuleEvalResult {
+  matchedRules: PolicyConditionalRule[];
+  effectiveAction?: PolicyRuleAction;
+  primaryRule?: PolicyConditionalRule;
+  triggerJudge: boolean;
+}
+
 export interface CanaryWireConfig {
+  policyVersion?: 2 | 3;
   ignoreRules?: string[];
   ignorePaths?: string[];
   suppressions?: SuppressionRule[];
@@ -72,6 +133,8 @@ export interface CanaryWireConfig {
   failOn?: Severity;
   runtime?: RuntimePolicyConfig;
   lineage?: LineagePolicyConfig;
+  intentJudge?: IntentJudgeConfig;
+  rules?: PolicyConditionalRule[];
   alerts?: AlertsPolicyConfig;
 }
 
@@ -275,6 +338,13 @@ export function loadConfigFile(configPath: string): LoadedConfig {
   const obj = raw as Record<string, unknown>;
   const config: CanaryWireConfig = {};
 
+  if (obj["policyVersion"] !== undefined) {
+    if (obj["policyVersion"] !== 2 && obj["policyVersion"] !== 3) {
+      throw new Error(`invalid config ${absPath}: "policyVersion" must be 2 or 3`);
+    }
+    config.policyVersion = obj["policyVersion"];
+  }
+
   if (obj["ignoreRules"] !== undefined) {
     if (!Array.isArray(obj["ignoreRules"]) || !obj["ignoreRules"].every((v) => typeof v === "string")) {
       throw new Error(`invalid config ${absPath}: "ignoreRules" must be an array of strings`);
@@ -430,6 +500,180 @@ export function loadConfigFile(configPath: string): LoadedConfig {
       lineageCfg.roles = rolesMap;
     }
     config.lineage = lineageCfg;
+  }
+
+  if (obj["intentJudge"] !== undefined) {
+    if (typeof obj["intentJudge"] !== "object" || obj["intentJudge"] === null || Array.isArray(obj["intentJudge"])) {
+      throw new Error(`invalid config ${absPath}: "intentJudge" must be an object`);
+    }
+    const ij = obj["intentJudge"] as Record<string, unknown>;
+    const judgeCfg: IntentJudgeConfig = {
+      enabled: typeof ij["enabled"] === "boolean" ? ij["enabled"] : false,
+    };
+    if (ij["enabled"] !== undefined && typeof ij["enabled"] !== "boolean") {
+      throw new Error(`invalid config ${absPath}: "intentJudge.enabled" must be a boolean`);
+    }
+    if (ij["provider"] !== undefined) {
+      if (ij["provider"] !== "ollama" && ij["provider"] !== "openai-local") {
+        throw new Error(`invalid config ${absPath}: "intentJudge.provider" must be "ollama" or "openai-local"`);
+      }
+      judgeCfg.provider = ij["provider"] as IntentJudgeProvider;
+    }
+    if (ij["allowRemoteJudgeUrl"] !== undefined) {
+      if (typeof ij["allowRemoteJudgeUrl"] !== "boolean") {
+        throw new Error(`invalid config ${absPath}: "intentJudge.allowRemoteJudgeUrl" must be a boolean`);
+      }
+      judgeCfg.allowRemoteJudgeUrl = ij["allowRemoteJudgeUrl"];
+    }
+    if (ij["endpoint"] !== undefined) {
+      if (typeof ij["endpoint"] !== "string" || !ij["endpoint"].trim()) {
+        throw new Error(`invalid config ${absPath}: "intentJudge.endpoint" must be a non-empty URL string`);
+      }
+      validateJudgeEndpoint(ij["endpoint"], Boolean(judgeCfg.allowRemoteJudgeUrl));
+      judgeCfg.endpoint = ij["endpoint"].trim();
+    }
+    if (ij["model"] !== undefined) {
+      if (typeof ij["model"] !== "string" || !ij["model"].trim()) {
+        throw new Error(`invalid config ${absPath}: "intentJudge.model" must be a non-empty string`);
+      }
+      judgeCfg.model = ij["model"].trim();
+    }
+    if (ij["triggers"] !== undefined) {
+      const validTriggers = new Set<IntentJudgeTrigger>([
+        "tainted-egress",
+        "high-impact-mutation",
+        "post-tool-anomaly",
+        "policy-rule",
+      ]);
+      if (
+        !Array.isArray(ij["triggers"]) ||
+        !(ij["triggers"] as unknown[]).every(
+          (t) => typeof t === "string" && validTriggers.has(t as IntentJudgeTrigger),
+        )
+      ) {
+        throw new Error(
+          `invalid config ${absPath}: "intentJudge.triggers" must be an array of tainted-egress, high-impact-mutation, post-tool-anomaly, policy-rule`,
+        );
+      }
+      judgeCfg.triggers = ij["triggers"] as IntentJudgeTrigger[];
+    }
+    if (ij["onEscalate"] !== undefined) {
+      if (!["prompt", "block", "audit"].includes(String(ij["onEscalate"]))) {
+        throw new Error(`invalid config ${absPath}: "intentJudge.onEscalate" must be prompt, block, or audit`);
+      }
+      judgeCfg.onEscalate = ij["onEscalate"] as IntentJudgeOnEscalate;
+    }
+    if (ij["onUnavailable"] !== undefined) {
+      if (!["fallback-deterministic", "prompt", "block"].includes(String(ij["onUnavailable"]))) {
+        throw new Error(
+          `invalid config ${absPath}: "intentJudge.onUnavailable" must be fallback-deterministic, prompt, or block`,
+        );
+      }
+      judgeCfg.onUnavailable = ij["onUnavailable"] as IntentJudgeOnUnavailable;
+    }
+    if (ij["timeoutMs"] !== undefined) {
+      if (typeof ij["timeoutMs"] !== "number" || !Number.isFinite(ij["timeoutMs"]) || ij["timeoutMs"] <= 0) {
+        throw new Error(`invalid config ${absPath}: "intentJudge.timeoutMs" must be a positive number`);
+      }
+      judgeCfg.timeoutMs = ij["timeoutMs"];
+    }
+    if (ij["maxInputChars"] !== undefined) {
+      if (typeof ij["maxInputChars"] !== "number" || !Number.isFinite(ij["maxInputChars"]) || ij["maxInputChars"] < 256) {
+        throw new Error(`invalid config ${absPath}: "intentJudge.maxInputChars" must be >= 256`);
+      }
+      judgeCfg.maxInputChars = ij["maxInputChars"];
+    }
+    if (ij["cacheMaxEntries"] !== undefined) {
+      if (typeof ij["cacheMaxEntries"] !== "number" || !Number.isInteger(ij["cacheMaxEntries"]) || ij["cacheMaxEntries"] <= 0) {
+        throw new Error(`invalid config ${absPath}: "intentJudge.cacheMaxEntries" must be a positive integer`);
+      }
+      judgeCfg.cacheMaxEntries = ij["cacheMaxEntries"];
+    }
+    config.intentJudge = judgeCfg;
+  }
+
+  if (obj["rules"] !== undefined) {
+    if (!Array.isArray(obj["rules"])) {
+      throw new Error(`invalid config ${absPath}: "rules" must be an array`);
+    }
+    const validActions = new Set<PolicyRuleAction>(["allow", "audit", "prompt", "judge", "block"]);
+    const validCategories = new Set<ToolCategory>([
+      "read",
+      "write",
+      "shell",
+      "network",
+      "mcp-external",
+      "subagent",
+      "other",
+    ]);
+    const parsedRules: PolicyConditionalRule[] = [];
+    for (const item of obj["rules"]) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        throw new Error(`invalid config ${absPath}: each rules[] entry must be an object`);
+      }
+      const r = item as Record<string, unknown>;
+      if (typeof r["id"] !== "string" || !r["id"].trim()) {
+        throw new Error(`invalid config ${absPath}: each rules[] entry requires a non-empty "id"`);
+      }
+      if (typeof r["then"] !== "string" || !validActions.has(r["then"] as PolicyRuleAction)) {
+        throw new Error(`invalid config ${absPath}: rule "${r["id"]}" has invalid "then" (allow|audit|prompt|judge|block)`);
+      }
+      if (typeof r["when"] !== "object" || r["when"] === null || Array.isArray(r["when"])) {
+        throw new Error(`invalid config ${absPath}: rule "${r["id"]}" requires a "when" condition object`);
+      }
+      const w = r["when"] as Record<string, unknown>;
+      const when: PolicyRuleCondition = {};
+      if (w["tainted"] !== undefined) {
+        if (typeof w["tainted"] !== "boolean") {
+          throw new Error(`invalid config ${absPath}: rule "${r["id"]}" when.tainted must be a boolean`);
+        }
+        when.tainted = w["tainted"];
+      }
+      if (w["phase"] !== undefined) {
+        if (w["phase"] !== "pre" && w["phase"] !== "post") {
+          throw new Error(`invalid config ${absPath}: rule "${r["id"]}" when.phase must be "pre" or "post"`);
+        }
+        when.phase = w["phase"];
+      }
+      if (w["minDepth"] !== undefined) {
+        if (typeof w["minDepth"] !== "number" || !Number.isInteger(w["minDepth"]) || w["minDepth"] < 0) {
+          throw new Error(`invalid config ${absPath}: rule "${r["id"]}" when.minDepth must be a non-negative integer`);
+        }
+        when.minDepth = w["minDepth"];
+      }
+      if (w["toolCategory"] !== undefined) {
+        if (
+          !Array.isArray(w["toolCategory"]) ||
+          !(w["toolCategory"] as unknown[]).every((c) => typeof c === "string" && validCategories.has(c as ToolCategory))
+        ) {
+          throw new Error(`invalid config ${absPath}: rule "${r["id"]}" has invalid when.toolCategory`);
+        }
+        when.toolCategory = w["toolCategory"] as ToolCategory[];
+      }
+      for (const k of ["toolName", "path", "domain", "agentRole"] as const) {
+        if (w[k] !== undefined) {
+          if (!Array.isArray(w[k]) || !(w[k] as unknown[]).every((v) => typeof v === "string")) {
+            throw new Error(`invalid config ${absPath}: rule "${r["id"]}" when.${k} must be an array of strings`);
+          }
+          when[k] = (w[k] as string[]).map((s) => s.trim()).filter(Boolean);
+        }
+      }
+      if (r["severity"] !== undefined && (typeof r["severity"] !== "string" || !VALID_SEVERITIES.has(r["severity"]))) {
+        throw new Error(`invalid config ${absPath}: rule "${r["id"]}" has invalid severity`);
+      }
+      if (r["enabled"] !== undefined && typeof r["enabled"] !== "boolean") {
+        throw new Error(`invalid config ${absPath}: rule "${r["id"]}" enabled must be a boolean`);
+      }
+      parsedRules.push({
+        id: r["id"].trim(),
+        when,
+        then: r["then"] as PolicyRuleAction,
+        ...(typeof r["severity"] === "string" ? { severity: r["severity"] as Severity } : {}),
+        ...(typeof r["reason"] === "string" && r["reason"].trim() ? { reason: r["reason"].trim() } : {}),
+        ...(typeof r["enabled"] === "boolean" ? { enabled: r["enabled"] } : {}),
+      });
+    }
+    config.rules = parsedRules;
   }
 
   if (obj["alerts"] !== undefined) {
@@ -734,4 +978,227 @@ export function applyPolicyAndBaseline(
   }
 
   return { active, suppressed, expiredRuleCount };
+}
+
+const POLICY_RULE_ACTION_RANK: Record<PolicyRuleAction, number> = {
+  allow: 1,
+  audit: 2,
+  judge: 3,
+  prompt: 4,
+  block: 5,
+};
+
+function matchesConditionalRule(
+  rule: PolicyConditionalRule,
+  ctx: ConditionalRuleEvalContext,
+  categories: readonly ToolCategory[],
+  domains: readonly string[],
+  normPaths: readonly string[],
+  caseInsensitivePaths: boolean,
+): boolean {
+  if (rule.enabled === false) return false;
+  const w = rule.when;
+
+  if (w.phase !== undefined && w.phase !== ctx.phase) return false;
+  if (w.tainted !== undefined && w.tainted !== ctx.tainted) return false;
+  if (w.minDepth !== undefined && (ctx.lineageDepth ?? 0) < w.minDepth) return false;
+
+  if (w.toolName && w.toolName.length > 0) {
+    const ok = w.toolName.some((pat) => matchGlob(pat, ctx.toolName, true));
+    if (!ok) return false;
+  }
+
+  if (w.toolCategory && w.toolCategory.length > 0) {
+    const ok = w.toolCategory.some((cat) => categories.includes(cat));
+    if (!ok) return false;
+  }
+
+  if (w.agentRole && w.agentRole.length > 0) {
+    const role = ctx.agentRole ?? "";
+    if (!role || !w.agentRole.some((pat) => matchGlob(pat, role, true))) return false;
+  }
+
+  if (w.path && w.path.length > 0) {
+    if (normPaths.length === 0) return false;
+    const ok = normPaths.some((p) => w.path!.some((pat) => matchGlob(pat, p, caseInsensitivePaths)));
+    if (!ok) return false;
+  }
+
+  if (w.domain && w.domain.length > 0) {
+    if (domains.length === 0) return false;
+    const ok = domains.some((d) => w.domain!.some((pat) => matchGlob(pat, d, true)));
+    if (!ok) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Evaluate declarative `policyVersion: 3` `when -> then` conditional rules.
+ * Precedence among multiple matching rules: `block > prompt > judge > audit > allow`.
+ */
+export function evaluateConditionalRules(
+  rules: readonly PolicyConditionalRule[] | undefined,
+  ctx: ConditionalRuleEvalContext,
+): ConditionalRuleEvalResult {
+  if (!rules || rules.length === 0) {
+    return { matchedRules: [], triggerJudge: false };
+  }
+
+  const categories =
+    ctx.toolCategories ??
+    classifyToolCategories({
+      toolName: ctx.toolName,
+      toolInput: ctx.toolInput,
+      shellCommand: ctx.shellCommand,
+      transport: ctx.transport,
+    });
+  const domains = extractDomainsFromValue([ctx.toolInput, ctx.shellCommand]);
+  const normPaths = (ctx.targetPaths ?? []).map((p) => normalizePolicyPath(p, ctx.cwd, ctx.home));
+  const caseInsensitivePaths = (ctx.platform ?? process.platform) === "win32";
+
+  const matched: PolicyConditionalRule[] = [];
+  for (const rule of rules) {
+    if (matchesConditionalRule(rule, ctx, categories, domains, normPaths, caseInsensitivePaths)) {
+      matched.push(rule);
+    }
+  }
+
+  if (matched.length === 0) {
+    return { matchedRules: [], triggerJudge: false };
+  }
+
+  let primary = matched[0]!;
+  for (let i = 1; i < matched.length; i++) {
+    const cur = matched[i]!;
+    if (POLICY_RULE_ACTION_RANK[cur.then] > POLICY_RULE_ACTION_RANK[primary.then]) {
+      primary = cur;
+    }
+  }
+
+  return {
+    matchedRules: matched,
+    effectiveAction: primary.then,
+    primaryRule: primary,
+    triggerJudge: matched.some((r) => r.then === "judge"),
+  };
+}
+
+export const DEFAULT_POLICY_V3_RULES: readonly PolicyConditionalRule[] = [
+  {
+    id: "prompt-external-when-tainted",
+    when: {
+      tainted: true,
+      toolCategory: ["network", "mcp-external", "subagent"],
+    },
+    then: "prompt",
+    severity: "high",
+    reason: "Require approval before external or subagent calls in a tainted session",
+  },
+];
+
+/**
+ * Upgrade an existing v2 `.canarywirerc.json` (or create a fresh one) to `policyVersion: 3`,
+ * preserving every existing field (`ignoreRules`, `suppressions`, `runtime`, `lineage`, `alerts`).
+ */
+export function migrateConfigToPolicyV3(
+  configPath: string,
+  opts: {
+    failOn?: Severity;
+    baseline?: string;
+    intentJudge?: Partial<IntentJudgeConfig>;
+    dryRun?: boolean;
+  } = {},
+): { path: string; created: boolean; migrated: boolean; config: CanaryWireConfig } {
+  const absPath = resolve(configPath);
+  const existed = existsSync(absPath);
+  let root: Record<string, unknown> = {};
+  if (existed) {
+    const parsed = parseJsonc(readFileSync(absPath, "utf8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`cannot migrate ${absPath}: expected a JSON object`);
+    }
+    root = { ...(parsed as Record<string, unknown>) };
+  }
+
+  const prevVersion = root["policyVersion"];
+  root["policyVersion"] = 3;
+  if (!existed) {
+    if (opts.failOn) root["failOn"] = opts.failOn;
+    if (opts.baseline) root["baseline"] = opts.baseline;
+    if (root["suppressions"] === undefined) root["suppressions"] = [];
+  }
+
+  if (root["lineage"] === undefined) {
+    root["lineage"] = {
+      propagationMode: "explicit-or-spawn",
+    };
+  }
+
+  const existingJudge =
+    typeof root["intentJudge"] === "object" && root["intentJudge"] !== null && !Array.isArray(root["intentJudge"])
+      ? (root["intentJudge"] as Record<string, unknown>)
+      : {};
+
+  const nextJudge: IntentJudgeConfig = {
+    enabled:
+      opts.intentJudge?.enabled !== undefined
+        ? opts.intentJudge.enabled
+        : typeof existingJudge["enabled"] === "boolean"
+          ? existingJudge["enabled"]
+          : false,
+    provider:
+      opts.intentJudge?.provider ??
+      (existingJudge["provider"] === "openai-local" ? "openai-local" : "ollama"),
+    endpoint:
+      opts.intentJudge?.endpoint ??
+      (typeof existingJudge["endpoint"] === "string" ? existingJudge["endpoint"] : DEFAULT_OLLAMA_ENDPOINT),
+    model:
+      opts.intentJudge?.model ??
+      (typeof existingJudge["model"] === "string" ? existingJudge["model"] : DEFAULT_JUDGE_MODEL),
+    triggers:
+      opts.intentJudge?.triggers ??
+      (Array.isArray(existingJudge["triggers"])
+        ? (existingJudge["triggers"] as IntentJudgeTrigger[])
+        : ["tainted-egress", "high-impact-mutation", "post-tool-anomaly"]),
+    onEscalate:
+      opts.intentJudge?.onEscalate ??
+      (existingJudge["onEscalate"] === "block" || existingJudge["onEscalate"] === "audit"
+        ? existingJudge["onEscalate"]
+        : "prompt"),
+    onUnavailable:
+      opts.intentJudge?.onUnavailable ??
+      (existingJudge["onUnavailable"] === "prompt" || existingJudge["onUnavailable"] === "block"
+        ? existingJudge["onUnavailable"]
+        : "fallback-deterministic"),
+    timeoutMs:
+      opts.intentJudge?.timeoutMs ??
+      (typeof existingJudge["timeoutMs"] === "number" ? existingJudge["timeoutMs"] : 2500),
+  };
+
+  validateJudgeEndpoint(nextJudge.endpoint!, Boolean(opts.intentJudge?.allowRemoteJudgeUrl));
+  root["intentJudge"] = nextJudge;
+
+  if (!Array.isArray(root["rules"])) {
+    root["rules"] = DEFAULT_POLICY_V3_RULES;
+  }
+
+  if (!opts.dryRun) {
+    mkdirSync(dirname(absPath), { recursive: true });
+    writeFileSync(absPath, JSON.stringify(root, null, 2) + "\n", "utf8");
+    const loaded = loadConfigFile(absPath);
+    return {
+      path: absPath,
+      created: !existed,
+      migrated: !existed || prevVersion !== 3 || opts.intentJudge !== undefined,
+      config: loaded.config,
+    };
+  }
+
+  return {
+    path: absPath,
+    created: !existed,
+    migrated: !existed || prevVersion !== 3 || opts.intentJudge !== undefined,
+    config: root as unknown as CanaryWireConfig,
+  };
 }

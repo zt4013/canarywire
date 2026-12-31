@@ -15,12 +15,19 @@ import {
 import type { HookConcreteClient } from "../core/hook-adapter";
 import { HOOK_CONCRETE_CLIENTS } from "../core/hook-adapter";
 import {
+  DEFAULT_JUDGE_MODEL,
+  DEFAULT_OLLAMA_ENDPOINT,
+  DEFAULT_OPENAI_LOCAL_ENDPOINT,
+} from "../core/intent-judge";
+import type { JudgeProbeSummary } from "../core/intent-judge";
+import {
   buildBaseline,
   DEFAULT_BASELINE_FILENAME,
   DEFAULT_CONFIG_FILENAME,
   discoverConfigPath,
   loadBaselineFile,
   loadConfigFile,
+  migrateConfigToPolicyV3,
   writeBaselineFile,
 } from "../core/policy";
 import {
@@ -55,6 +62,12 @@ export interface InitOptions {
   dryRun?: boolean;
   /** Generate initial .canarywirerc.json & canarywire.baseline.json for legacy repos. */
   baseline?: boolean;
+  /** Enable & scaffold local `127.0.0.1` Semantic Intent Judge in `.canarywirerc.json` (`policyVersion: 3`). */
+  withJudge?: boolean;
+  /** Upgrade `.canarywirerc.json` to `policyVersion: 3` (preserving v2 fields; keeps judge disabled unless `--with-judge`). */
+  migrate?: boolean;
+  /** Pre-probed local `127.0.0.1` Ollama / OpenAI-local endpoint status. */
+  judgeProbe?: JudgeProbeSummary;
   /** Wrap enforcement mode (default: "block"). */
   mode?: WrapMode;
   /** Launcher binary used inside MCP configs (default: "canarywire"). */
@@ -101,6 +114,7 @@ export interface DoctorOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   routesPath?: string;
+  judgeProbe?: JudgeProbeSummary;
   redact?: boolean;
   isSea?: boolean;
 }
@@ -151,6 +165,14 @@ export interface InitReport {
   agentHooks?: AgentHookRecord[];
   remoteRoutes?: RemoteRouteActionRecord[];
   policyCreated?: string;
+  policyMigrated?: string;
+  judgeConfigured?: {
+    enabled: boolean;
+    provider: string;
+    endpoint: string;
+    model: string;
+    reachable?: boolean;
+  };
   baselineCreated?: { path: string; entries: number };
   machineUnwrappedCount: number;
 }
@@ -1925,6 +1947,8 @@ export function runInit(options: InitOptions = {}): InitReport {
     : installPreCommitHook(targetDir, failOn, dryRun, display);
 
   let policyCreated: string | undefined;
+  let policyMigrated: string | undefined;
+  let judgeConfigured: InitReport["judgeConfigured"] | undefined;
   let baselineCreated: { path: string; entries: number } | undefined;
 
   if (options.baseline) {
@@ -1968,6 +1992,54 @@ export function runInit(options: InitOptions = {}): InitReport {
     baselineCreated = { path: display(baselinePath), entries: baseline.entries.length };
   }
 
+  if (options.withJudge || options.migrate) {
+    const rcPath = resolve(targetDir, DEFAULT_CONFIG_FILENAME);
+    const preferred = options.judgeProbe?.preferred;
+    const provider = preferred?.provider ?? "ollama";
+    const endpoint =
+      preferred?.endpoint ??
+      (provider === "openai-local" ? DEFAULT_OPENAI_LOCAL_ENDPOINT : DEFAULT_OLLAMA_ENDPOINT);
+    const model = preferred?.recommendedModel ?? DEFAULT_JUDGE_MODEL;
+
+    const migRes = migrateConfigToPolicyV3(rcPath, {
+      failOn,
+      baseline: options.baseline ? DEFAULT_BASELINE_FILENAME : undefined,
+      intentJudge: options.withJudge
+        ? {
+            enabled: true,
+            provider,
+            endpoint,
+            model,
+          }
+        : undefined,
+      dryRun,
+    });
+    if (migRes.created) {
+      policyCreated = display(rcPath);
+    } else if (migRes.migrated) {
+      policyMigrated = display(rcPath);
+    }
+    const ij = migRes.config.intentJudge;
+    if (ij) {
+      judgeConfigured = {
+        enabled: Boolean(ij.enabled),
+        provider: ij.provider ?? provider,
+        endpoint: ij.endpoint ?? endpoint,
+        model: ij.model ?? model,
+        ...(options.judgeProbe ? { reachable: Boolean(preferred?.reachable) } : {}),
+      };
+    }
+  } else if (options.judgeProbe?.anyReachable && options.judgeProbe.preferred) {
+    const p = options.judgeProbe.preferred;
+    judgeConfigured = {
+      enabled: false,
+      provider: p.provider,
+      endpoint: p.endpoint,
+      model: p.recommendedModel ?? DEFAULT_JUDGE_MODEL,
+      reachable: true,
+    };
+  }
+
   // Count machine-wide unwrapped stdio servers so users know if `--global` would protect more
   let machineUnwrappedCount = 0;
   if (!options.global) {
@@ -1991,6 +2063,8 @@ export function runInit(options: InitOptions = {}): InitReport {
     ...(agentHooks.length > 0 ? { agentHooks } : {}),
     ...(remoteRoutes.length > 0 ? { remoteRoutes } : {}),
     ...(policyCreated ? { policyCreated } : {}),
+    ...(policyMigrated ? { policyMigrated } : {}),
+    ...(judgeConfigured ? { judgeConfigured } : {}),
     ...(baselineCreated ? { baselineCreated } : {}),
     machineUnwrappedCount,
   };
@@ -2200,9 +2274,13 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
 
   // 5. Policy & Baseline
   const cfgPath = discoverConfigPath({ cwd });
+  let loadedPolicyForDoctor = undefined as ReturnType<typeof loadConfigFile>["config"] | undefined;
   if (cfgPath) {
     try {
       const loaded = loadConfigFile(cfgPath);
+      loadedPolicyForDoctor = loaded.config;
+      const verTag = loaded.config.policyVersion ? `policyVersion: ${loaded.config.policyVersion}, ` : "";
+      const ruleTag = loaded.config.rules?.length ? `, ${loaded.config.rules.length} rule(s)` : "";
       const baseSummary = loaded.config.baseline
         ? (() => {
             const bp = resolve(dirname(loaded.path), loaded.config.baseline);
@@ -2215,7 +2293,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
         id: "policy",
         label: "Policy & Baseline",
         status: "ok",
-        summary: `${display(loaded.path)} (${baseSummary})`,
+        summary: `${display(loaded.path)} (${verTag}${baseSummary}${ruleTag})`,
       });
     } catch (e) {
       checks.push({
@@ -2349,6 +2427,48 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
       ? { detail: "Run `canarywire service install` to autostart the Live Shield daemon on login (zero sudo)." }
       : {}),
   });
+
+  // 12. Local 127.0.0.1 Semantic Intent Judge
+  const judgeCfg = loadedPolicyForDoctor?.intentJudge;
+  const probe = options.judgeProbe;
+  if (judgeCfg?.enabled) {
+    const provider = judgeCfg.provider ?? "ollama";
+    const endpoint =
+      judgeCfg.endpoint ?? (provider === "openai-local" ? DEFAULT_OPENAI_LOCAL_ENDPOINT : DEFAULT_OLLAMA_ENDPOINT);
+    const model = judgeCfg.model ?? DEFAULT_JUDGE_MODEL;
+    const matchedProbe = probe?.probes.find(
+      (p) => p.endpoint === endpoint.replace(/\/+$/, "") || p.provider === provider,
+    );
+    const reachable = matchedProbe?.reachable;
+    checks.push({
+      id: "intent-judge",
+      label: "Local Intent Judge",
+      status: reachable === false ? "warn" : "ok",
+      summary: `Enabled (${provider} @ ${endpoint}, model=${model}${reachable === true ? ", ONLINE" : reachable === false ? ", OFFLINE" : ""})`,
+      ...(reachable === false
+        ? {
+            detail: `Start your local ${provider} server or set onUnavailable="fallback-deterministic" (currently "${judgeCfg.onUnavailable ?? "fallback-deterministic"}").`,
+          }
+        : {}),
+    });
+  } else if (probe?.anyReachable && probe.preferred) {
+    const p = probe.preferred;
+    checks.push({
+      id: "intent-judge",
+      label: "Local Intent Judge",
+      status: "info",
+      summary: `Disabled (local ${p.provider} detected at ${p.endpoint}${p.recommendedModel ? `, model=${p.recommendedModel}` : ""})`,
+      detail: "Run `canarywire init --with-judge` to enable 127.0.0.1 semantic goal-hijack & paraphrase-exfil checks.",
+    });
+  } else {
+    checks.push({
+      id: "intent-judge",
+      label: "Local Intent Judge",
+      status: "info",
+      summary: "Disabled by default (zero extra latency; 100% deterministic guards active)",
+      detail: "Optional: run `canarywire init --with-judge` when Ollama (:11434) or llama.cpp (:1234) is running locally.",
+    });
+  }
 
   const ok = !checks.some((c) => c.status === "fail");
 

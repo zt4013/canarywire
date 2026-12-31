@@ -10,6 +10,7 @@ import {
   loadConfigFile,
   upsertRuntimePolicyRule,
 } from "../core/policy";
+import { scrubUserGoalText } from "../core/intent-judge";
 import { SessionLineageGraph } from "../core/lineage";
 import type { LineageSummary, RegisterHandoffInput } from "../core/lineage";
 import {
@@ -758,6 +759,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
   const pendingApprovals = new Map<string, PendingApprovalEntry>();
   const mountedRoutes = new Map<string, MountedRouteEntry>();
   const hookTaintSessions = new Map<string, HookTaintSessionEntry>();
+  const hookUserGoals = new Map<string, { goal: string; updatedAtMs: number }>();
   const lineageGraph = new SessionLineageGraph();
   const sseClients = new Set<ServerResponse>();
   const notifyEnabled = opts.notify !== undefined ? opts.notify : !opts.quiet;
@@ -968,6 +970,17 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         (id) => hookTaintSessions.get(id)?.tracker.getSummary() ?? { tainted: false, tokenCount: 0, sources: [] },
       ),
     );
+  };
+
+  const getEffectiveUserGoal = (sessionId: string, ancestors: readonly string[]): string | undefined => {
+    const now = Date.now();
+    const own = hookUserGoals.get(sessionId);
+    if (own && now - own.updatedAtMs <= HOOK_TAINT_TTL_MS) return own.goal;
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      const anc = hookUserGoals.get(ancestors[i]!);
+      if (anc && now - anc.updatedAtMs <= HOOK_TAINT_TTL_MS) return anc.goal;
+    }
+    return undefined;
   };
 
   const mountRoute = (input: Omit<ProxyRouteRecord, "createdAt"> & { createdAt?: string }): DaemonRouteView => {
@@ -1315,6 +1328,30 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
       return;
     }
 
+    if (method === "POST" && pathname === "/api/hook/goal") {
+      let body: { sessionId?: unknown; userPrompt?: unknown };
+      try {
+        body = (await readJsonBody(req)) as { sessionId?: unknown; userPrompt?: unknown };
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      if (typeof body?.sessionId !== "string" || !body.sessionId.trim() || typeof body.userPrompt !== "string") {
+        sendJson(res, 400, { error: "Missing sessionId or userPrompt" });
+        return;
+      }
+      const goal = scrubUserGoalText(body.userPrompt);
+      if (goal) {
+        if (hookUserGoals.size >= 256) {
+          const oldest = hookUserGoals.keys().next().value;
+          if (oldest !== undefined) hookUserGoals.delete(oldest);
+        }
+        hookUserGoals.set(body.sessionId.trim(), { goal, updatedAtMs: Date.now() });
+      }
+      sendJson(res, 200, { ok: true, goal });
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/hook/taint/observe") {
       let body: HookTaintObserveRequest;
       try {
@@ -1348,6 +1385,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         lineageGraph.markSessionTainted(body.sessionId, true, body.cwd);
       }
       const summary = getEffectiveHookTaintSummary(body.sessionId, lineage.ancestors);
+      const userGoal = getEffectiveUserGoal(body.sessionId, lineage.ancestors);
       ingestTelemetry({
         sessionId: body.sessionId,
         sessionName: body.sessionName || `hook:${body.sessionId.slice(0, 12)}`,
@@ -1356,7 +1394,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         taint: summary,
         lineage,
       });
-      sendJson(res, 200, { ok: true, addedCount: obs.addedCount, sourceLabel: obs.sourceLabel, summary, lineage });
+      sendJson(res, 200, {
+        ok: true,
+        addedCount: obs.addedCount,
+        sourceLabel: obs.sourceLabel,
+        summary,
+        lineage,
+        ...(userGoal ? { userGoal } : {}),
+      });
       return;
     }
 
@@ -1403,7 +1448,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         lineage = lineageGraph.getSummary(body.sessionId);
       }
       const summary = getEffectiveHookTaintSummary(body.sessionId, lineage.ancestors);
-      sendJson(res, 200, { ok: true, matches, summary, lineage });
+      const userGoal = getEffectiveUserGoal(body.sessionId, lineage.ancestors);
+      sendJson(res, 200, { ok: true, matches, summary, lineage, ...(userGoal ? { userGoal } : {}) });
       return;
     }
 

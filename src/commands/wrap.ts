@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
+import type { IntentJudgeConfig } from "../core/intent-judge";
 import {
   attenuateCapabilities,
   ENV_CAP_CEILING,
@@ -16,7 +17,7 @@ import {
 } from "../core/lineage";
 import type { LineagePolicyConfig, LineageSummary } from "../core/lineage";
 import type { CanaryWireLockfile, LockedToolSnapshot } from "../core/lockfile";
-import type { RuntimePolicyConfig } from "../core/policy";
+import type { PolicyConditionalRule, RuntimePolicyConfig } from "../core/policy";
 import { createEphemeralCA } from "../sandbox/ca";
 import { DaemonClient } from "../sandbox/daemon-client";
 import { prepareOsSandboxedSpawn } from "../sandbox/os-sandbox";
@@ -43,6 +44,9 @@ export interface WrapOptions {
   pathGuard?: boolean;
   runtimePolicy?: RuntimePolicyConfig;
   lineagePolicy?: LineagePolicyConfig;
+  intentJudge?: IntentJudgeConfig;
+  policyRules?: PolicyConditionalRule[];
+  userGoal?: string;
   agentRole?: string;
   taintKeyPath?: string;
   env?: NodeJS.ProcessEnv;
@@ -360,10 +364,14 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       runtimePolicy: opts.runtimePolicy,
       capabilityCeiling: inheritedOrRoleCeiling,
       agentRole: resolvedRole.matchedRole,
+      intentJudge: opts.intentJudge,
+      policyRules: opts.policyRules,
+      userGoal: opts.userGoal,
+      transport: "stdio",
       cwd: targetCwd,
       promptTimeoutMs: opts.promptTimeoutMs,
       requestApproval:
-        mode === "prompt"
+        mode === "prompt" || opts.intentJudge?.enabled || (opts.policyRules?.length ?? 0) > 0
           ? (req) =>
               daemonClient.requestApproval({
                 sessionId,

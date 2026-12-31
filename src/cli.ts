@@ -14,6 +14,8 @@ import { runLock } from "./commands/lock";
 import { runProxy } from "./commands/proxy";
 import { HOOK_CONCRETE_CLIENTS } from "./core/hook-adapter";
 import type { HookClientKind, HookConcreteClient } from "./core/hook-adapter";
+import { probeLocalJudgeEndpoints } from "./core/intent-judge";
+import type { JudgeProbeSummary } from "./core/intent-judge";
 import { packageVersion, resolveScanBaseDir, runScan } from "./commands/scan";
 import { runService } from "./commands/service";
 import type { ServiceAction } from "./commands/service";
@@ -260,6 +262,8 @@ INIT OPTIONS
   --launcher <bin>       Launcher written to MCP configs: canarywire | npx (default: canarywire)
   --with-baseline        Create .canarywirerc.json + initial canarywire.baseline.json
   --update-baseline      Alias for --with-baseline
+  --with-judge           Auto-probe local 127.0.0.1 Ollama/llama.cpp and enable intentJudge in .canarywirerc.json
+  --migrate              Upgrade existing .canarywirerc.json to policyVersion: 3 (preserves all v2 rules)
   --fail-on <sev>        Severity threshold written to pre-commit hook & .canarywirerc.json (default: high)
   --no-redact            Show full paths instead of ~
   --json                 Machine-readable JSON output
@@ -491,6 +495,8 @@ const COMMAND_ALLOWED_FLAGS: Record<CliCommand, ReadonlySet<string>> = {
     "dry-run",
     "with-baseline",
     "update-baseline",
+    "with-judge",
+    "migrate",
     "mode",
     "launcher",
     "fail-on",
@@ -841,6 +847,8 @@ async function main(argv: string[]): Promise<number> {
         "dry-run": { type: "boolean" },
         launcher: { type: "string" },
         "with-baseline": { type: "boolean" },
+        "with-judge": { type: "boolean" },
+        migrate: { type: "boolean" },
         out: { type: "string", short: "o" },
         lockfile: { type: "string", short: "f" },
         ascii: { type: "boolean" },
@@ -937,6 +945,10 @@ async function main(argv: string[]): Promise<number> {
     try {
       const allGuards = Boolean(values["all-guards"]);
       const hookClients = parseHookClientsFlag(values["hook-clients"]);
+      const withJudge = Boolean(values["with-judge"]);
+      const migrate = Boolean(values["migrate"]);
+      const judgeProbe: JudgeProbeSummary | undefined =
+        withJudge || allGuards ? await probeLocalJudgeEndpoints({ timeoutMs: 450 }) : undefined;
       const report = runInit({
         target: positionals[1],
         cwd: process.cwd(),
@@ -950,6 +962,9 @@ async function main(argv: string[]): Promise<number> {
         wrapOnly: Boolean(values["wrap-only"]),
         dryRun: Boolean(values["dry-run"]),
         baseline: Boolean(values["with-baseline"] || values["update-baseline"]),
+        withJudge,
+        migrate,
+        judgeProbe,
         mode: wrapModeRaw as WrapMode,
         launcher: launcherRaw as WrapLauncher,
         failOn: (failOn as Severity | undefined) ?? "high",
@@ -992,9 +1007,27 @@ async function main(argv: string[]): Promise<number> {
 
   if (command === "doctor") {
     try {
+      const cwd = process.cwd();
+      let judgeProbe: JudgeProbeSummary | undefined;
+      const discoveredCfg = discoverConfigPath({ cwd });
+      if (discoveredCfg) {
+        try {
+          const ij = loadConfigFile(discoveredCfg).config.intentJudge;
+          if (ij?.enabled) {
+            judgeProbe = await probeLocalJudgeEndpoints({
+              ollamaEndpoint: ij.provider === "openai-local" ? undefined : ij.endpoint,
+              openaiEndpoint: ij.provider === "openai-local" ? ij.endpoint : undefined,
+              timeoutMs: 350,
+            });
+          }
+        } catch {
+          /* let runDoctor surface invalid config error cleanly */
+        }
+      }
       const report = runDoctor({
-        cwd: process.cwd(),
+        cwd,
         routesPath: values["routes-file"],
+        judgeProbe,
         redact: !values["no-redact"],
         isSea: isSeaBinary(),
       });
@@ -1100,6 +1133,8 @@ async function main(argv: string[]): Promise<number> {
         pathGuard: !values["no-path-guard"],
         runtimePolicy: loadedCfg?.runtime,
         lineagePolicy: loadedCfg?.lineage,
+        intentJudge: loadedCfg?.intentJudge,
+        policyRules: loadedCfg?.rules,
         webhookDispatcher,
         daemonUrl: values.daemon,
         daemonToken: values["daemon-token"],
@@ -1220,6 +1255,8 @@ async function main(argv: string[]): Promise<number> {
         pathGuard: !values["no-path-guard"],
         runtimePolicy: loadedCfg?.runtime,
         lineagePolicy: loadedCfg?.lineage,
+        intentJudge: loadedCfg?.intentJudge,
+        policyRules: loadedCfg?.rules,
         webhookDispatcher,
         daemonUrl: values.daemon,
         daemonToken: values["daemon-token"],

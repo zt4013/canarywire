@@ -80,6 +80,7 @@ export interface HookTaintObserveResponse {
   sourceLabel?: string;
   summary?: TaintSummary;
   lineage?: LineageSummary;
+  userGoal?: string;
 }
 
 export interface HookTaintCheckRequest {
@@ -110,6 +111,17 @@ export interface HookTaintCheckResponse {
   matches: TaintMatch[];
   summary?: TaintSummary;
   lineage?: LineageSummary;
+  userGoal?: string;
+}
+
+export interface HookGoalRecordRequest {
+  sessionId: string;
+  userPrompt: string;
+}
+
+export interface HookGoalRecordResponse {
+  ok: boolean;
+  goal?: string;
 }
 
 export function defaultDaemonStatePath(): string {
@@ -257,6 +269,7 @@ export class DaemonClient {
         sourceLabel: data.sourceLabel,
         summary: data.summary,
         lineage: data.lineage,
+        ...(typeof data.userGoal === "string" ? { userGoal: data.userGoal } : {}),
       };
     } catch {
       return { ok: false, addedCount: 0 };
@@ -296,9 +309,46 @@ export class DaemonClient {
         matches: Array.isArray(data.matches) ? data.matches : [],
         summary: data.summary,
         lineage: data.lineage,
+        ...(typeof data.userGoal === "string" ? { userGoal: data.userGoal } : {}),
       };
     } catch {
       return { ok: false, matches: [] };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Store the DLP-scrubbed current user prompt anchor in daemon RAM so subsequent
+   * PreToolUse calls (and spawned subagents) can evaluate semantic goal alignment.
+   */
+  async recordHookGoal(req: HookGoalRecordRequest): Promise<HookGoalRecordResponse> {
+    const target = this.resolveTarget();
+    if (!target) return { ok: false };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1000);
+    try {
+      const res = await fetch(`${target.url}/api/hook/goal`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CanaryWire-Token": target.token,
+        },
+        body: JSON.stringify(req),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false };
+      }
+      const data = (await res.json()) as Partial<HookGoalRecordResponse>;
+      return {
+        ok: true,
+        ...(typeof data.goal === "string" ? { goal: data.goal } : {}),
+      };
+    } catch {
+      return { ok: false };
     } finally {
       clearTimeout(timer);
     }

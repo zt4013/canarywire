@@ -2,13 +2,15 @@ import { canonicalHash } from "../core/canonical";
 import { redactArgumentsForDlp, scanArgumentsForDlp } from "../core/dlp";
 import type { DlpAction, DlpCustomPattern, DlpFinding } from "../core/dlp";
 import { scanInjection } from "../core/injection";
+import { LocalIntentJudge } from "../core/intent-judge";
+import type { IntentJudgeConfig } from "../core/intent-judge";
 import { inspectCapabilityCeiling } from "../core/lineage";
 import type { CapabilityCeiling } from "../core/lineage";
 import { buildToolSnapshot } from "../core/lockfile";
 import type { LockedToolSnapshot } from "../core/lockfile";
-import { inspectToolPathAccess } from "../core/path-guard";
-import { matchGlob } from "../core/policy";
-import type { RuntimePolicyConfig } from "../core/policy";
+import { extractToolPathOperations, inspectToolPathAccess } from "../core/path-guard";
+import { evaluateConditionalRules, matchGlob } from "../core/policy";
+import type { PolicyConditionalRule, RuntimePolicyConfig } from "../core/policy";
 import { SessionTaintTracker } from "../core/taint";
 import type { RequestTaintContext, TaintSummary } from "../core/taint";
 import { SEVERITY_ORDER } from "../core/types";
@@ -50,6 +52,8 @@ export interface WrapAuditEvent {
     | "shell-guard"
     | "path-guard"
     | "lineage-capability"
+    | "policy-rule"
+    | "intent-judge"
     | "hook-output-poison";
   action: "blocked" | "sanitized" | "audited" | "allowed";
   severity: Severity;
@@ -80,6 +84,10 @@ export interface StdioFirewallOptions {
   runtimePolicy?: RuntimePolicyConfig;
   capabilityCeiling?: CapabilityCeiling;
   agentRole?: string;
+  intentJudge?: IntentJudgeConfig;
+  policyRules?: PolicyConditionalRule[];
+  userGoal?: string;
+  transport?: "stdio" | "http-proxy";
   cwd?: string;
   home?: string;
   promptTimeoutMs?: number;
@@ -133,6 +141,11 @@ export class StdioMcpFirewall {
   private readonly runtimePolicy?: RuntimePolicyConfig;
   private readonly capabilityCeiling?: CapabilityCeiling;
   private readonly agentRole?: string;
+  private readonly intentJudgeConfig?: IntentJudgeConfig;
+  private readonly intentJudge?: LocalIntentJudge;
+  private readonly policyRules: PolicyConditionalRule[];
+  private userGoal?: string;
+  private readonly transport: "stdio" | "http-proxy";
   private readonly cwd?: string;
   private readonly home?: string;
   private readonly taint = new SessionTaintTracker();
@@ -163,6 +176,11 @@ export class StdioMcpFirewall {
     this.runtimePolicy = opts.runtimePolicy;
     this.capabilityCeiling = opts.capabilityCeiling;
     this.agentRole = opts.agentRole;
+    this.intentJudgeConfig = opts.intentJudge;
+    this.intentJudge = opts.intentJudge?.enabled ? new LocalIntentJudge(opts.intentJudge) : undefined;
+    this.policyRules = opts.policyRules ?? [];
+    this.userGoal = opts.userGoal;
+    this.transport = opts.transport ?? "stdio";
     this.cwd = opts.cwd;
     this.home = opts.home;
     this.promptTimeoutMs = opts.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
@@ -172,6 +190,237 @@ export class StdioMcpFirewall {
 
   getTaintSummary(): TaintSummary {
     return this.taint.getSummary();
+  }
+
+  setUserGoal(goal: string | undefined): void {
+    this.userGoal = goal?.trim() || undefined;
+  }
+
+  private async evaluatePolicyAndJudge(opts: {
+    id: string | number | undefined;
+    hasId: boolean;
+    toolName: string;
+    args: unknown;
+  }): Promise<HostLineResult | undefined> {
+    if (this.policyRules.length === 0 && !this.intentJudge?.enabled) {
+      return undefined;
+    }
+
+    const taintSummary = this.taint.getSummary();
+    const targetPaths = extractToolPathOperations(opts.toolName, opts.args).map((o) => o.rawPath);
+    const ruleEval = evaluateConditionalRules(this.policyRules, {
+      phase: "pre",
+      tainted: taintSummary.tainted,
+      toolName: opts.toolName,
+      toolInput: opts.args,
+      targetPaths,
+      agentRole: this.agentRole,
+      transport: this.transport,
+      cwd: this.cwd,
+      home: this.home,
+    });
+
+    if (ruleEval.effectiveAction === "audit" && ruleEval.primaryRule) {
+      this.emit({
+        kind: "policy-rule",
+        action: "audited",
+        severity: ruleEval.primaryRule.severity ?? "medium",
+        toolName: opts.toolName,
+        summary: `Policy rule "${ruleEval.primaryRule.id}" matched tools/call "${opts.toolName}"`,
+        detail: ruleEval.primaryRule.reason ?? "Matched policyVersion 3 conditional rule",
+      });
+    } else if (ruleEval.effectiveAction === "block" && ruleEval.primaryRule) {
+      const rule = ruleEval.primaryRule;
+      const reason = rule.reason ?? `Blocked by policy rule "${rule.id}"`;
+      if (this.mode === "audit") {
+        this.emit({
+          kind: "policy-rule",
+          action: "audited",
+          severity: rule.severity ?? "high",
+          toolName: opts.toolName,
+          summary: `Policy rule "${rule.id}" violation on "${opts.toolName}" (audit mode)`,
+          detail: reason,
+        });
+      } else {
+        this.emit({
+          kind: "policy-rule",
+          action: "blocked",
+          severity: rule.severity ?? "high",
+          toolName: opts.toolName,
+          summary: `Blocked tools/call "${opts.toolName}" by policy rule "${rule.id}"`,
+          detail: reason,
+        });
+        if (opts.hasId) {
+          this.inFlight.delete(String(opts.id));
+          return {
+            respondToHost: JSON.stringify({
+              jsonrpc: "2.0",
+              id: opts.id,
+              error: {
+                code: -32007,
+                message: `CanaryWire Policy Rule "${rule.id}" blocked "${opts.toolName}": ${reason}`,
+              },
+            }),
+          };
+        }
+        return {};
+      }
+    } else if (ruleEval.effectiveAction === "prompt" && ruleEval.primaryRule) {
+      const rule = ruleEval.primaryRule;
+      const reason = rule.reason ?? `Approval required by policy rule "${rule.id}"`;
+      if (this.mode === "audit") {
+        this.emit({
+          kind: "policy-rule",
+          action: "audited",
+          severity: rule.severity ?? "high",
+          toolName: opts.toolName,
+          summary: `Policy rule "${rule.id}" triggered prompt (audit mode)`,
+          detail: reason,
+        });
+      } else {
+        const approval = await this.askPromptApproval({
+          kind: "policy-rule",
+          severity: rule.severity ?? "high",
+          toolName: opts.toolName,
+          summary: `Approval required (${rule.id}): "${opts.toolName}"`,
+          detail: reason,
+        });
+        if (approval === "deny") {
+          this.emit({
+            kind: "policy-rule",
+            action: "blocked",
+            severity: rule.severity ?? "high",
+            toolName: opts.toolName,
+            summary: `Denied tools/call "${opts.toolName}" by policy rule "${rule.id}"`,
+            detail: reason,
+          });
+          if (opts.hasId) {
+            this.inFlight.delete(String(opts.id));
+            return {
+              respondToHost: JSON.stringify({
+                jsonrpc: "2.0",
+                id: opts.id,
+                error: {
+                  code: -32007,
+                  message: `CanaryWire Policy Rule "${rule.id}" denied "${opts.toolName}": ${reason}`,
+                },
+              }),
+            };
+          }
+          return {};
+        }
+        this.emit({
+          kind: "policy-rule",
+          action: "allowed",
+          severity: "info",
+          toolName: opts.toolName,
+          summary: `Approved tools/call "${opts.toolName}" (${approval})`,
+          detail: reason,
+        });
+      }
+    }
+
+    if (this.intentJudge?.enabled) {
+      const judgeRes = await this.intentJudge.evaluate({
+        phase: "pre",
+        toolName: opts.toolName,
+        toolInput: opts.args,
+        targetPaths,
+        taintSummary,
+        taintTracker: this.taint,
+        dlpPatterns: this.dlpPatterns,
+        userGoal: this.userGoal,
+        cwd: this.cwd,
+        transport: this.transport,
+        forceByPolicyRule: ruleEval.triggerJudge,
+      });
+
+      if (judgeRes.invoked && judgeRes.verdict !== "allow") {
+        const sev = judgeRes.riskScore >= 85 ? "critical" : "high";
+        const onEscalate = this.intentJudgeConfig?.onEscalate ?? "prompt";
+        const shouldBlockDirectly =
+          judgeRes.verdict === "block" || (judgeRes.verdict === "escalate" && onEscalate === "block");
+        const shouldAuditOnly =
+          this.mode === "audit" || (judgeRes.verdict === "escalate" && onEscalate === "audit");
+
+        if (shouldAuditOnly) {
+          this.emit({
+            kind: "intent-judge",
+            action: "audited",
+            severity: sev,
+            toolName: opts.toolName,
+            summary: `Local Semantic Judge flagged "${opts.toolName}" (${judgeRes.category}, score ${judgeRes.riskScore})`,
+            detail: judgeRes.reason,
+          });
+        } else if (shouldBlockDirectly) {
+          this.emit({
+            kind: "intent-judge",
+            action: "blocked",
+            severity: sev,
+            toolName: opts.toolName,
+            summary: `Local Semantic Judge blocked "${opts.toolName}" (${judgeRes.category}, score ${judgeRes.riskScore})`,
+            detail: judgeRes.reason,
+          });
+          if (opts.hasId) {
+            this.inFlight.delete(String(opts.id));
+            return {
+              respondToHost: JSON.stringify({
+                jsonrpc: "2.0",
+                id: opts.id,
+                error: {
+                  code: -32007,
+                  message: `CanaryWire Local Intent Judge blocked "${opts.toolName}" (${judgeRes.category}): ${judgeRes.reason}`,
+                },
+              }),
+            };
+          }
+          return {};
+        } else {
+          // Escalate -> interactive approval prompt (fail-closed)
+          const approval = await this.askPromptApproval({
+            kind: "intent-judge",
+            severity: sev,
+            toolName: opts.toolName,
+            summary: `Semantic Judge escalation (${judgeRes.category}, score ${judgeRes.riskScore}): "${opts.toolName}"`,
+            detail: judgeRes.reason,
+          });
+          if (approval === "deny") {
+            this.emit({
+              kind: "intent-judge",
+              action: "blocked",
+              severity: sev,
+              toolName: opts.toolName,
+              summary: `Denied escalated "${opts.toolName}" (${judgeRes.category})`,
+              detail: judgeRes.reason,
+            });
+            if (opts.hasId) {
+              this.inFlight.delete(String(opts.id));
+              return {
+                respondToHost: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: opts.id,
+                  error: {
+                    code: -32007,
+                    message: `CanaryWire Local Intent Judge denied "${opts.toolName}" (${judgeRes.category}): ${judgeRes.reason}`,
+                  },
+                }),
+              };
+            }
+            return {};
+          }
+          this.emit({
+            kind: "intent-judge",
+            action: "allowed",
+            severity: "info",
+            toolName: opts.toolName,
+            summary: `Approved Semantic Judge escalation on "${opts.toolName}" (${approval})`,
+            detail: judgeRes.reason,
+          });
+        }
+      }
+    }
+
+    return undefined;
   }
 
   private async askPromptApproval(req: Omit<PromptApprovalRequest, "timeoutMs">): Promise<ApprovalDecision> {
@@ -511,7 +760,29 @@ export class StdioMcpFirewall {
    */
   async handleHostLineAsync(rawLine: string): Promise<HostLineResult> {
     if (this.mode !== "prompt") {
-      return this.handleHostLine(rawLine);
+      const syncRes = this.handleHostLine(rawLine);
+      if (syncRes.forwardToChild === undefined || (this.policyRules.length === 0 && !this.intentJudge?.enabled)) {
+        return syncRes;
+      }
+      const trimmed = syncRes.forwardToChild.trim();
+      if (!trimmed.startsWith("{")) return syncRes;
+      try {
+        const msg = JSON.parse(trimmed) as Record<string, unknown>;
+        if (msg["method"] !== "tools/call") return syncRes;
+        const params = isRecord(msg["params"]) ? msg["params"] : undefined;
+        const toolName = typeof params?.["name"] === "string" ? params["name"] : "";
+        const id = msg["id"];
+        const hasId = typeof id === "number" || typeof id === "string";
+        const override = await this.evaluatePolicyAndJudge({
+          id: hasId ? id : undefined,
+          hasId,
+          toolName,
+          args: params?.["arguments"],
+        });
+        return override ?? syncRes;
+      } catch {
+        return syncRes;
+      }
     }
 
     const trimmed = rawLine.trim();
@@ -819,6 +1090,15 @@ export class StdioMcpFirewall {
         });
       }
     }
+
+    // 4) Policy v3 conditional rules & Local Semantic Intent Judge
+    const judgeOverride = await this.evaluatePolicyAndJudge({
+      id: hasId ? id : undefined,
+      hasId,
+      toolName,
+      args: effectiveArgs,
+    });
+    if (judgeOverride) return judgeOverride;
 
     const taintCtx = this.taintEnabled ? this.taint.classifyRequest(toolName, params) : undefined;
     if (hasId) this.trackRequest(String(id), { method, toolName, taintCtx });

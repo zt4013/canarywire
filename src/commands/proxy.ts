@@ -4,9 +4,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
+import type { IntentJudgeConfig } from "../core/intent-judge";
 import type { LineagePolicyConfig } from "../core/lineage";
 import type { LockedToolSnapshot } from "../core/lockfile";
-import type { RuntimePolicyConfig } from "../core/policy";
+import type { PolicyConditionalRule, RuntimePolicyConfig } from "../core/policy";
 import type { TaintSummary } from "../core/taint";
 import { DaemonClient } from "../sandbox/daemon-client";
 import type { ApprovalDecision } from "../sandbox/daemon-client";
@@ -41,6 +42,9 @@ export interface McpProxyOptions {
   pathGuard?: boolean;
   runtimePolicy?: RuntimePolicyConfig;
   lineagePolicy?: LineagePolicyConfig;
+  intentJudge?: IntentJudgeConfig;
+  policyRules?: PolicyConditionalRule[];
+  userGoal?: string;
   webhookDispatcher?: AlertWebhookDispatcher;
   cwd?: string;
   daemonUrl?: string;
@@ -500,11 +504,15 @@ export function createMcpProxyHandler(opts: McpProxyOptions): McpProxyHandler {
     taint: opts.taint,
     pathGuard: opts.pathGuard,
     runtimePolicy: opts.runtimePolicy,
+    intentJudge: opts.intentJudge,
+    policyRules: opts.policyRules,
+    userGoal: opts.userGoal,
+    transport: "http-proxy",
     cwd: opts.cwd ?? process.cwd(),
     promptTimeoutMs: opts.promptTimeoutMs,
     requestApproval:
       opts.requestApproval ??
-      (mode === "prompt" && daemonClient
+      ((mode === "prompt" || opts.intentJudge?.enabled || (opts.policyRules?.length ?? 0) > 0) && daemonClient
         ? (req) =>
             daemonClient.requestApproval({
               sessionId,
