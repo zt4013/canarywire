@@ -29,6 +29,14 @@ export interface NormalizedHookEvent {
   phase: "pre" | "post";
   eventName: string;
   sessionId: string;
+  /** Optional parent orchestrator session/conversation ID when invoked inside a subagent. */
+  parentSessionId?: string;
+  /** Optional tool_use_id / callId of this tool invocation (for deterministic subagent handoff binding). */
+  toolUseId?: string;
+  /** Optional parent_tool_use_id linking a subagent event back to the spawning Task/Agent tool call. */
+  parentToolUseId?: string;
+  /** Optional subagent role or type name (e.g. "research", "Explore", "Codebase Researcher"). */
+  agentRole?: string;
   cwd?: string;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -274,6 +282,41 @@ export function normalizeHookInput(
     (typeof rec["sessionId"] === "string" && rec["sessionId"]) ||
     "default-hook-session";
 
+  const rawParentSessionId =
+    (typeof rec["parent_session_id"] === "string" && rec["parent_session_id"].trim()) ||
+    (typeof rec["parentSessionId"] === "string" && rec["parentSessionId"].trim()) ||
+    (typeof rec["parent_conversation_id"] === "string" && rec["parent_conversation_id"].trim()) ||
+    (typeof rec["parentConversationId"] === "string" && rec["parentConversationId"].trim()) ||
+    (typeof rec["parent_trajectory_id"] === "string" && rec["parent_trajectory_id"].trim()) ||
+    (typeof rec["parentTrajectoryId"] === "string" && rec["parentTrajectoryId"].trim()) ||
+    (typeof rec["root_session_id"] === "string" && rec["root_session_id"].trim()) ||
+    (typeof rec["rootSessionId"] === "string" && rec["rootSessionId"].trim()) ||
+    undefined;
+  const parentSessionId =
+    rawParentSessionId && rawParentSessionId !== sessionId ? rawParentSessionId : undefined;
+
+  const toolUseId =
+    (typeof rec["tool_use_id"] === "string" && rec["tool_use_id"].trim()) ||
+    (typeof rec["toolUseId"] === "string" && rec["toolUseId"].trim()) ||
+    (typeof agyToolCall?.["id"] === "string" && (agyToolCall["id"] as string).trim()) ||
+    undefined;
+
+  const parentToolUseId =
+    (typeof rec["parent_tool_use_id"] === "string" && rec["parent_tool_use_id"].trim()) ||
+    (typeof rec["parentToolUseId"] === "string" && rec["parentToolUseId"].trim()) ||
+    undefined;
+
+  const agentRole =
+    (typeof rec["subagent_type"] === "string" && rec["subagent_type"].trim()) ||
+    (typeof rec["subagentType"] === "string" && rec["subagentType"].trim()) ||
+    (typeof rec["agent_role"] === "string" && rec["agent_role"].trim()) ||
+    (typeof rec["agentRole"] === "string" && rec["agentRole"].trim()) ||
+    (typeof rec["agent_type"] === "string" && rec["agent_type"].trim()) ||
+    (typeof rec["agentType"] === "string" && rec["agentType"].trim()) ||
+    (typeof rec["role"] === "string" && rec["role"].trim()) ||
+    (typeof toolInfo?.["agent_role"] === "string" && (toolInfo["agent_role"] as string).trim()) ||
+    undefined;
+
   const workspaceRoots = Array.isArray(rec["workspace_roots"])
     ? rec["workspace_roots"].filter((x): x is string => typeof x === "string")
     : Array.isArray(rec["workspacePaths"])
@@ -388,6 +431,10 @@ export function normalizeHookInput(
     phase,
     eventName,
     sessionId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(toolUseId ? { toolUseId } : {}),
+    ...(parentToolUseId ? { parentToolUseId } : {}),
+    ...(agentRole ? { agentRole } : {}),
     cwd,
     toolName,
     toolInput: rawInput,

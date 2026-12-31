@@ -4,6 +4,17 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
+import {
+  attenuateCapabilities,
+  ENV_CAP_CEILING,
+  ENV_PARENT_SESSION,
+  loadOrCreateLineageHmacKey,
+  resolveRoleCapabilityProfile,
+  signCapabilityToken,
+  strictestWrapMode,
+  verifyCapabilityToken,
+} from "../core/lineage";
+import type { LineagePolicyConfig, LineageSummary } from "../core/lineage";
 import type { CanaryWireLockfile, LockedToolSnapshot } from "../core/lockfile";
 import type { RuntimePolicyConfig } from "../core/policy";
 import { createEphemeralCA } from "../sandbox/ca";
@@ -31,6 +42,10 @@ export interface WrapOptions {
   taint?: boolean;
   pathGuard?: boolean;
   runtimePolicy?: RuntimePolicyConfig;
+  lineagePolicy?: LineagePolicyConfig;
+  agentRole?: string;
+  taintKeyPath?: string;
+  env?: NodeJS.ProcessEnv;
   webhookDispatcher?: AlertWebhookDispatcher;
   daemonUrl?: string;
   daemonToken?: string;
@@ -107,8 +122,7 @@ export function loadLockedToolsForWrap(
  * Strictly keeps `stdout` pure JSON-RPC — all alerts go to `stderr` and/or `--audit-log`.
  */
 export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
-  const mode: WrapMode = opts.mode ?? "block";
-  const allowedDomains = opts.allowedDomains ?? [];
+  const baseEnv = opts.env ?? process.env;
   const networkGuard = opts.networkGuard !== false;
   const stdin = opts.stdin ?? process.stdin;
   const stdout = opts.stdout ?? process.stdout;
@@ -133,6 +147,82 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
     token: opts.daemonToken,
     statePath: opts.daemonStatePath,
   });
+
+  // Verify incoming Multi-Agent Lineage environment ceiling (fail-closed on tampered HMAC token)
+  const rawParentEnv =
+    typeof baseEnv[ENV_PARENT_SESSION] === "string" ? baseEnv[ENV_PARENT_SESSION]!.trim() || undefined : undefined;
+  const rawCapToken =
+    typeof baseEnv[ENV_CAP_CEILING] === "string" ? baseEnv[ENV_CAP_CEILING]!.trim() || undefined : undefined;
+  let verifiedCapPayload: ReturnType<typeof verifyCapabilityToken>;
+  if (rawCapToken) {
+    verifiedCapPayload = verifyCapabilityToken(rawCapToken, loadOrCreateLineageHmacKey(opts.taintKeyPath));
+    if (!verifiedCapPayload) {
+      const failEv: WrapAuditEvent = {
+        ts: new Date().toISOString(),
+        kind: "lineage-capability",
+        action: "blocked",
+        severity: "critical",
+        summary: `Rejected tampered or expired ${ENV_CAP_CEILING} capability token in wrap`,
+        detail: `Child MCP server spawn refused because ${ENV_CAP_CEILING} failed HMAC-SHA256 verification`,
+      };
+      events.push(failEv);
+      if (auditLogPath) {
+        try {
+          appendFileSync(auditLogPath, JSON.stringify(failEv) + "\n", "utf8");
+        } catch {
+          /* ignore */
+        }
+      }
+      if (!opts.quiet) {
+        stderr.write(`[canarywire wrap] [BLOCKED] [CRITICAL] ${failEv.summary} — ${failEv.detail}\n`);
+      }
+      return { exitCode: 2, events };
+    }
+  }
+
+  const parentSessionId = verifiedCapPayload?.parentSessionId ?? rawParentEnv;
+  const effectiveAgentRole = opts.agentRole ?? verifiedCapPayload?.agentRole;
+  const resolvedRole = resolveRoleCapabilityProfile(effectiveAgentRole, opts.lineagePolicy?.roles);
+  const inheritedOrRoleCeiling = attenuateCapabilities({
+    parentCeiling: verifiedCapPayload?.ceiling,
+    roleProfile: resolvedRole.profile,
+  });
+  const exportedChildCeiling = attenuateCapabilities({
+    parentCeiling: verifiedCapPayload?.ceiling,
+    roleProfile: {
+      ...resolvedRole.profile,
+      ...(opts.allowTools && opts.allowTools.length > 0 ? { allowTools: opts.allowTools } : {}),
+      ...(opts.denyTools && opts.denyTools.length > 0 ? { denyTools: opts.denyTools } : {}),
+    },
+    baseRuntime: opts.runtimePolicy,
+  });
+
+  const mode: WrapMode =
+    strictestWrapMode(opts.mode ?? "block", inheritedOrRoleCeiling?.mode) ?? (opts.mode ?? "block");
+  const requestedDomains = (opts.allowedDomains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean);
+  const deniedDomainSet = new Set(
+    (inheritedOrRoleCeiling?.deniedDomains ?? opts.runtimePolicy?.deniedDomains ?? [])
+      .map((d) => d.trim().toLowerCase().replace(/^\*\./, ""))
+      .filter(Boolean),
+  );
+  const allowedDomains = (
+    inheritedOrRoleCeiling?.allowedDomains !== undefined
+      ? requestedDomains.filter((d) => inheritedOrRoleCeiling.allowedDomains!.includes(d))
+      : requestedDomains
+  ).filter((d) => !deniedDomainSet.has(d));
+
+  const lineageSummary: LineageSummary = {
+    sessionId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    rootSessionId: parentSessionId ?? sessionId,
+    ancestors: parentSessionId ? [parentSessionId] : [],
+    childSessionIds: [],
+    depth: parentSessionId ? 1 : 0,
+    ...(resolvedRole.matchedRole ? { agentRole: resolvedRole.matchedRole } : {}),
+    ...(parentSessionId ? { via: "env" } : {}),
+    ...(inheritedOrRoleCeiling ? { ceiling: inheritedOrRoleCeiling } : {}),
+  };
+
   let activeFirewall: StdioMcpFirewall | undefined;
 
   const recordAudit = (ev: WrapAuditEvent): void => {
@@ -144,6 +234,7 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       mode,
       event: ev,
       taint: activeFirewall?.getTaintSummary(),
+      lineage: lineageSummary,
     });
     if (opts.webhookDispatcher?.enabled) {
       void opts.webhookDispatcher
@@ -178,7 +269,18 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
   let shimsHandle: ReturnType<typeof installShims> | undefined;
   let osChildHandle: OsSandboxChildHandle | undefined;
   const osSandboxMode: OsSandboxMode = opts.osSandbox ?? "off";
-  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  childEnv[ENV_PARENT_SESSION] = sessionId;
+  if (exportedChildCeiling) {
+    childEnv[ENV_CAP_CEILING] = signCapabilityToken(
+      {
+        parentSessionId: sessionId,
+        agentRole: resolvedRole.matchedRole,
+        ceiling: exportedChildCeiling,
+      },
+      loadOrCreateLineageHmacKey(opts.taintKeyPath),
+    );
+  }
 
   try {
     if (networkGuard || osSandboxMode !== "off") {
@@ -256,6 +358,8 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       taint: opts.taint,
       pathGuard: opts.pathGuard,
       runtimePolicy: opts.runtimePolicy,
+      capabilityCeiling: inheritedOrRoleCeiling,
+      agentRole: resolvedRole.matchedRole,
       cwd: targetCwd,
       promptTimeoutMs: opts.promptTimeoutMs,
       requestApproval:
@@ -279,6 +383,7 @@ export async function runWrap(opts: WrapOptions): Promise<WrapResult> {
       transport: "stdio",
       mode,
       taint: firewall.getTaintSummary(),
+      lineage: lineageSummary,
     });
 
     const prepared = prepareOsSandboxedSpawn({

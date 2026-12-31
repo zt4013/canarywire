@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseJsonc } from "../adapters/parsers";
+import type { WrapMode } from "../sandbox/stdio-firewall";
+import type { AgentRoleCapabilityProfile, LineagePolicyConfig, LineagePropagationMode } from "./lineage";
 import type { Finding, Severity, SuppressedFinding } from "./types";
 
 /**
@@ -69,6 +71,7 @@ export interface CanaryWireConfig {
   baseline?: string;
   failOn?: Severity;
   runtime?: RuntimePolicyConfig;
+  lineage?: LineagePolicyConfig;
   alerts?: AlertsPolicyConfig;
 }
 
@@ -349,6 +352,84 @@ export function loadConfigFile(configPath: string): LoadedConfig {
       }
     }
     config.runtime = runtimeCfg;
+  }
+
+  if (obj["lineage"] !== undefined) {
+    if (typeof obj["lineage"] !== "object" || obj["lineage"] === null || Array.isArray(obj["lineage"])) {
+      throw new Error(`invalid config ${absPath}: "lineage" must be an object`);
+    }
+    const ln = obj["lineage"] as Record<string, unknown>;
+    const lineageCfg: LineagePolicyConfig = {};
+    if (ln["propagationMode"] !== undefined) {
+      const validModes = new Set<LineagePropagationMode>([
+        "explicit-or-spawn",
+        "workspace-strict",
+        "explicit-only",
+      ]);
+      if (typeof ln["propagationMode"] !== "string" || !validModes.has(ln["propagationMode"] as LineagePropagationMode)) {
+        throw new Error(
+          `invalid config ${absPath}: "lineage.propagationMode" must be one of explicit-or-spawn, workspace-strict, explicit-only`,
+        );
+      }
+      lineageCfg.propagationMode = ln["propagationMode"] as LineagePropagationMode;
+    }
+    if (ln["handoffTtlMs"] !== undefined) {
+      if (typeof ln["handoffTtlMs"] !== "number" || ln["handoffTtlMs"] <= 0) {
+        throw new Error(`invalid config ${absPath}: "lineage.handoffTtlMs" must be a positive number`);
+      }
+      lineageCfg.handoffTtlMs = ln["handoffTtlMs"];
+    }
+    if (ln["roles"] !== undefined) {
+      if (typeof ln["roles"] !== "object" || ln["roles"] === null || Array.isArray(ln["roles"])) {
+        throw new Error(`invalid config ${absPath}: "lineage.roles" must be an object`);
+      }
+      const rolesMap: Record<string, AgentRoleCapabilityProfile> = {};
+      const validWrapModes = new Set<WrapMode>(["block", "sanitize", "audit", "prompt"]);
+      for (const [roleName, rawRole] of Object.entries(ln["roles"] as Record<string, unknown>)) {
+        if (typeof rawRole !== "object" || rawRole === null || Array.isArray(rawRole)) {
+          throw new Error(`invalid config ${absPath}: "lineage.roles.${roleName}" must be an object`);
+        }
+        const rr = rawRole as Record<string, unknown>;
+        const prof: AgentRoleCapabilityProfile = {};
+        if (rr["readOnlyFs"] !== undefined) {
+          if (typeof rr["readOnlyFs"] !== "boolean") {
+            throw new Error(`invalid config ${absPath}: "lineage.roles.${roleName}.readOnlyFs" must be a boolean`);
+          }
+          prof.readOnlyFs = rr["readOnlyFs"];
+        }
+        if (rr["denyShellWrite"] !== undefined) {
+          if (typeof rr["denyShellWrite"] !== "boolean") {
+            throw new Error(`invalid config ${absPath}: "lineage.roles.${roleName}.denyShellWrite" must be a boolean`);
+          }
+          prof.denyShellWrite = rr["denyShellWrite"];
+        }
+        for (const k of [
+          "fsAllowWrite",
+          "fsDenyWrite",
+          "fsDenyRead",
+          "allowedDomains",
+          "deniedDomains",
+          "allowTools",
+          "denyTools",
+        ] as const) {
+          if (rr[k] !== undefined) {
+            if (!Array.isArray(rr[k]) || !(rr[k] as unknown[]).every((v) => typeof v === "string")) {
+              throw new Error(`invalid config ${absPath}: "lineage.roles.${roleName}.${k}" must be an array of strings`);
+            }
+            prof[k] = (rr[k] as string[]).map((s) => s.trim()).filter(Boolean);
+          }
+        }
+        if (rr["mode"] !== undefined) {
+          if (typeof rr["mode"] !== "string" || !validWrapModes.has(rr["mode"] as WrapMode)) {
+            throw new Error(`invalid config ${absPath}: "lineage.roles.${roleName}.mode" must be block, sanitize, audit, or prompt`);
+          }
+          prof.mode = rr["mode"] as WrapMode;
+        }
+        rolesMap[roleName] = prof;
+      }
+      lineageCfg.roles = rolesMap;
+    }
+    config.lineage = lineageCfg;
   }
 
   if (obj["alerts"] !== undefined) {

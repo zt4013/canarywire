@@ -7,6 +7,7 @@ import {
   buildShingles,
   computeCoveredUniqueChars,
   extractTaintTokens,
+  mergeTaintSummaries,
   rot13,
   sha256Short,
   stripDelimiters,
@@ -570,5 +571,44 @@ export class BlindTaintSessionStore {
       tokenCount: session.tokens.length,
       sources: [...session.sources],
     };
+  }
+
+  /**
+   * Evaluate outbound arguments across `[...ancestorIds, sessionId]` using persisted
+   * `0600` keyed HMAC blind session files. Shingle hits on an ancestor token accumulate
+   * directly on that ancestor's session file, catching Swarm Split-Exfil across sibling
+   * subagents even when no `canarywire daemon` is running!
+   */
+  checkOutboundAcrossLineage(
+    sessionId: string,
+    ancestorIds: readonly string[],
+    args: unknown,
+  ): TaintMatch[] {
+    if (args === undefined || args === null) return [];
+    const chain = [...ancestorIds.filter((id) => id && id !== sessionId), sessionId];
+    const combined: TaintMatch[] = [];
+    const seen = new Set<string>();
+
+    for (const targetId of chain) {
+      const hits = this.checkOutboundArguments(targetId, args);
+      for (const h of hits) {
+        const key = `${h.fieldPath}:${h.tokenHash}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        combined.push(
+          targetId !== sessionId ? { ...h, inheritedFromSessionId: targetId } : h,
+        );
+      }
+    }
+
+    return combined;
+  }
+
+  /**
+   * Compute effective taint summary merging all ancestor blind sessions with `sessionId`.
+   */
+  getEffectiveSummary(sessionId: string, ancestorIds: readonly string[]): TaintSummary {
+    const chain = [...ancestorIds.filter((id) => id && id !== sessionId), sessionId];
+    return mergeTaintSummaries(chain.map((id) => this.getSummary(id)));
   }
 }

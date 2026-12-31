@@ -2,6 +2,8 @@ import { canonicalHash } from "../core/canonical";
 import { redactArgumentsForDlp, scanArgumentsForDlp } from "../core/dlp";
 import type { DlpAction, DlpCustomPattern, DlpFinding } from "../core/dlp";
 import { scanInjection } from "../core/injection";
+import { inspectCapabilityCeiling } from "../core/lineage";
+import type { CapabilityCeiling } from "../core/lineage";
 import { buildToolSnapshot } from "../core/lockfile";
 import type { LockedToolSnapshot } from "../core/lockfile";
 import { inspectToolPathAccess } from "../core/path-guard";
@@ -47,6 +49,7 @@ export interface WrapAuditEvent {
     | "ssrf-blocked"
     | "shell-guard"
     | "path-guard"
+    | "lineage-capability"
     | "hook-output-poison";
   action: "blocked" | "sanitized" | "audited" | "allowed";
   severity: Severity;
@@ -75,6 +78,8 @@ export interface StdioFirewallOptions {
   taint?: boolean;
   pathGuard?: boolean;
   runtimePolicy?: RuntimePolicyConfig;
+  capabilityCeiling?: CapabilityCeiling;
+  agentRole?: string;
   cwd?: string;
   home?: string;
   promptTimeoutMs?: number;
@@ -126,6 +131,8 @@ export class StdioMcpFirewall {
   private readonly taintEnabled: boolean;
   private readonly pathGuardEnabled: boolean;
   private readonly runtimePolicy?: RuntimePolicyConfig;
+  private readonly capabilityCeiling?: CapabilityCeiling;
+  private readonly agentRole?: string;
   private readonly cwd?: string;
   private readonly home?: string;
   private readonly taint = new SessionTaintTracker();
@@ -154,6 +161,8 @@ export class StdioMcpFirewall {
     this.taintEnabled = opts.taint !== false;
     this.pathGuardEnabled = opts.pathGuard !== false;
     this.runtimePolicy = opts.runtimePolicy;
+    this.capabilityCeiling = opts.capabilityCeiling;
+    this.agentRole = opts.agentRole;
     this.cwd = opts.cwd;
     this.home = opts.home;
     this.promptTimeoutMs = opts.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
@@ -260,6 +269,53 @@ export class StdioMcpFirewall {
             };
           }
           return {};
+        }
+      }
+
+      // Attenuated Subagent Lineage Capability Ceiling Guard
+      if (this.capabilityCeiling) {
+        const capHits = inspectCapabilityCeiling({
+          toolName,
+          toolInput: params?.["arguments"],
+          ceiling: this.capabilityCeiling,
+          agentRole: this.agentRole,
+          cwd: this.cwd,
+          home: this.home,
+        });
+        if (capHits.length > 0) {
+          const hit = capHits[0]!;
+          if (this.mode === "audit") {
+            this.emit({
+              kind: "lineage-capability",
+              action: "audited",
+              severity: hit.severity,
+              toolName,
+              summary: `${hit.summary} (audit mode)`,
+              detail: hit.detail,
+            });
+          } else {
+            this.emit({
+              kind: "lineage-capability",
+              action: "blocked",
+              severity: hit.severity,
+              toolName,
+              summary: hit.summary,
+              detail: hit.detail,
+            });
+            if (hasId) {
+              return {
+                respondToHost: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32006,
+                    message: `CanaryWire Lineage Guard blocked "${toolName}": ${hit.summary}`,
+                  },
+                }),
+              };
+            }
+            return {};
+          }
         }
       }
 
@@ -522,6 +578,59 @@ export class StdioMcpFirewall {
         summary: `Approved tools/call "${toolName}" (${approval})`,
         detail: reason,
       });
+    }
+
+    // 1a) Attenuated Subagent Lineage Capability Ceiling check with interactive prompt
+    if (this.capabilityCeiling) {
+      const capHits = inspectCapabilityCeiling({
+        toolName,
+        toolInput: params?.["arguments"],
+        ceiling: this.capabilityCeiling,
+        agentRole: this.agentRole,
+        cwd: this.cwd,
+        home: this.home,
+      });
+      if (capHits.length > 0) {
+        const hit = capHits[0]!;
+        const approval = await this.askPromptApproval({
+          kind: "lineage-capability",
+          severity: hit.severity,
+          toolName,
+          summary: `Approval required: ${hit.summary}`,
+          detail: hit.detail,
+        });
+        if (approval === "deny") {
+          this.emit({
+            kind: "lineage-capability",
+            action: "blocked",
+            severity: hit.severity,
+            toolName,
+            summary: `Denied ${hit.summary} (prompt)`,
+            detail: hit.detail,
+          });
+          if (hasId) {
+            return {
+              respondToHost: JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32006,
+                  message: `CanaryWire Lineage Guard denied "${toolName}": ${hit.summary}`,
+                },
+              }),
+            };
+          }
+          return {};
+        }
+        this.emit({
+          kind: "lineage-capability",
+          action: "allowed",
+          severity: "info",
+          toolName,
+          summary: `Approved ${hit.summary} (${approval})`,
+          detail: hit.detail,
+        });
+      }
     }
 
     // 1b) Self-Tamper & Runtime Path Capability check with interactive prompt

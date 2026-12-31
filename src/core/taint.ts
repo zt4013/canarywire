@@ -44,6 +44,8 @@ export interface TaintMatch {
   preview: string;
   /** First 12 hex chars of SHA-256(token) for correlation without leaking the secret. */
   tokenHash: string;
+  /** Populated when matched against an ancestor session in a multi-agent lineage DAG. */
+  inheritedFromSessionId?: string;
 }
 
 export interface TaintSummary {
@@ -766,4 +768,62 @@ export class SessionTaintTracker {
       sources: [...this.sources],
     };
   }
+}
+
+/**
+ * Merge taint summaries across `[root, ..., self]` in a multi-agent session lineage.
+ */
+export function mergeTaintSummaries(summaries: readonly TaintSummary[]): TaintSummary {
+  let tokenCount = 0;
+  const seenSources = new Set<string>();
+  const sources: TaintSourceInfo[] = [];
+
+  for (const s of summaries) {
+    tokenCount += s.tokenCount;
+    for (const src of s.sources) {
+      const key = `${src.label}\0${src.ts}`;
+      if (seenSources.has(key)) continue;
+      seenSources.add(key);
+      sources.push(src);
+    }
+  }
+
+  return {
+    tainted: tokenCount > 0,
+    tokenCount,
+    sources,
+  };
+}
+
+/**
+ * Evaluate outbound arguments against `[rootTracker, ..., selfTracker]`.
+ *
+ * Each ancestor tracker records rolling `split-chunk` shingle intervals on itself,
+ * catching Swarm Split-Exfil where multiple sibling subagents each leak one slice
+ * of a secret read by their common parent/orchestrator!
+ */
+export function checkOutboundAcrossLineageTrackers(
+  chain: ReadonlyArray<{ sessionId: string; tracker: SessionTaintTracker }>,
+  selfSessionId: string,
+  args: unknown,
+): TaintMatch[] {
+  if (chain.length === 0 || args === undefined || args === null) return [];
+  const combined: TaintMatch[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of chain) {
+    const hits = entry.tracker.checkOutboundArguments(args);
+    for (const h of hits) {
+      const key = `${h.fieldPath}:${h.tokenHash}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(
+        entry.sessionId !== selfSessionId
+          ? { ...h, inheritedFromSessionId: entry.sessionId }
+          : h,
+      );
+    }
+  }
+
+  return combined;
 }

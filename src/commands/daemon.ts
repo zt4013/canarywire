@@ -10,6 +10,8 @@ import {
   loadConfigFile,
   upsertRuntimePolicyRule,
 } from "../core/policy";
+import { SessionLineageGraph } from "../core/lineage";
+import type { LineageSummary, RegisterHandoffInput } from "../core/lineage";
 import {
   defaultRoutesPath,
   loadRoutesFile,
@@ -19,7 +21,11 @@ import {
   validateUpstreamHttpUrl,
 } from "../core/routes";
 import type { ProxyRouteRecord } from "../core/routes";
-import { SessionTaintTracker } from "../core/taint";
+import {
+  checkOutboundAcrossLineageTrackers,
+  mergeTaintSummaries,
+  SessionTaintTracker,
+} from "../core/taint";
 import type { TaintSummary } from "../core/taint";
 import {
   defaultDaemonStatePath,
@@ -92,6 +98,7 @@ export interface DaemonSessionRecord {
   eventCount: number;
   blockedCount: number;
   taint: TaintSummary;
+  lineage?: LineageSummary;
 }
 
 export interface DaemonEventEnvelope {
@@ -594,12 +601,19 @@ function render() {
       const srcHtml = tainted && s.taint.sources.length
         ? '<div class="mono muted" style="margin-top:6px">Sources: ' + s.taint.sources.map((x) => esc(x.label) + ' (' + x.tokenCount + ')').join(", ") + '</div>'
         : '';
+      const lineageHtml = s.lineage && (s.lineage.parentSessionId || s.lineage.agentRole)
+        ? '<div class="mono muted" style="margin-top:4px">lineage: ' +
+          (s.lineage.parentSessionId ? 'parent=' + esc(s.lineage.parentSessionId.slice(0, 12)) + ' ' : '') +
+          (s.lineage.agentRole ? 'role=' + esc(s.lineage.agentRole) + ' ' : '') +
+          'depth=' + s.lineage.depth + '</div>'
+        : '';
       return '<div class="session-item ' + (tainted ? 'tainted' : '') + '">' +
         '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">' +
           '<strong>' + esc(s.sessionName) + '</strong>' +
           '<span class="badge ' + (tainted ? 'b-tainted' : 'b-clean') + '">' + (tainted ? 'TAINTED (' + s.taint.tokenCount + ')' : 'CLEAN') + '</span>' +
         '</div>' +
         '<div class="mono muted" style="margin-top:4px">' + esc(s.transport) + ' · mode=' + esc(s.mode) + ' · events=' + s.eventCount + ' · blocked=' + s.blockedCount + '</div>' +
+        lineageHtml +
         srcHtml +
       '</div>';
     }).join("");
@@ -627,7 +641,7 @@ function render() {
     if (state.filter === "blocked" && ev.action !== "blocked") return false;
     if (state.filter === "taint" && ev.kind !== "taint-exfil" && ev.kind !== "taint-source") return false;
     if (state.filter === "dlp" && ev.kind !== "tool-call-dlp") return false;
-    if (state.filter === "shell" && ev.kind !== "shell-guard" && ev.kind !== "path-guard" && ev.kind !== "hook-output-poison") return false;
+    if (state.filter === "shell" && ev.kind !== "shell-guard" && ev.kind !== "path-guard" && ev.kind !== "lineage-capability" && ev.kind !== "hook-output-poison") return false;
     if (state.filter === "rugpull" && ev.kind !== "tools-list-rugpull" && ev.kind !== "tools-list-poison") return false;
     if (state.filter === "ssrf" && ev.kind !== "ssrf-blocked" && ev.kind !== "egress") return false;
     if (q) {
@@ -744,6 +758,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
   const pendingApprovals = new Map<string, PendingApprovalEntry>();
   const mountedRoutes = new Map<string, MountedRouteEntry>();
   const hookTaintSessions = new Map<string, HookTaintSessionEntry>();
+  const lineageGraph = new SessionLineageGraph();
   const sseClients = new Set<ServerResponse>();
   const notifyEnabled = opts.notify !== undefined ? opts.notify : !opts.quiet;
   const effectiveCwd = opts.cwd ?? process.cwd();
@@ -828,6 +843,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
     if (body.sessionName) sessionRec.sessionName = body.sessionName;
     if (body.mode) sessionRec.mode = body.mode;
     if (body.taint) sessionRec.taint = body.taint;
+    if (body.lineage) sessionRec.lineage = body.lineage;
 
     if (body.event) {
       sessionRec.eventCount++;
@@ -943,6 +959,15 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
     const tracker = new SessionTaintTracker();
     hookTaintSessions.set(sessionId, { tracker, lastSeenMs: now });
     return tracker;
+  };
+
+  const getEffectiveHookTaintSummary = (sessionId: string, ancestors: readonly string[]): TaintSummary => {
+    const chain = [...ancestors.filter((id) => id && id !== sessionId), sessionId];
+    return mergeTaintSummaries(
+      chain.map(
+        (id) => hookTaintSessions.get(id)?.tracker.getSummary() ?? { tainted: false, tokenCount: 0, sources: [] },
+      ),
+    );
   };
 
   const mountRoute = (input: Omit<ProxyRouteRecord, "createdAt"> & { createdAt?: string }): DaemonRouteView => {
@@ -1258,6 +1283,38 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
       return;
     }
 
+    if (method === "GET" && pathname === "/api/lineage") {
+      sendJson(res, 200, { ok: true, ...lineageGraph.exportState() });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/lineage/handoff") {
+      let body: Partial<RegisterHandoffInput>;
+      try {
+        body = (await readJsonBody(req)) as Partial<RegisterHandoffInput>;
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      if (!body || typeof body.parentSessionId !== "string" || !body.parentSessionId.trim()) {
+        sendJson(res, 400, { error: "Missing parentSessionId" });
+        return;
+      }
+      lineageGraph.registerHandoff({
+        parentSessionId: body.parentSessionId.trim(),
+        cwd: body.cwd,
+        toolUseId: body.toolUseId,
+        targetRole: body.targetRole,
+        targetType: body.targetType,
+        targetSubsessionId: body.targetSubsessionId,
+        spawnCount: body.spawnCount,
+        baseRuntime: body.baseRuntime,
+        lineagePolicy: body.lineagePolicy,
+      });
+      sendJson(res, 200, { ok: true, lineage: lineageGraph.getSummary(body.parentSessionId.trim()) });
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/hook/taint/observe") {
       let body: HookTaintObserveRequest;
       try {
@@ -1270,20 +1327,36 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         sendJson(res, 400, { error: "Missing sessionId or texts[]" });
         return;
       }
+      const lineage = lineageGraph.resolveSession({
+        sessionId: body.sessionId,
+        explicitParentId: body.parentSessionId,
+        parentToolUseId: body.parentToolUseId,
+        envParentId: body.envParentId,
+        envCeiling: body.envCeiling,
+        cwd: body.cwd,
+        agentRole: body.agentRole,
+        baseRuntime: body.runtimePolicy,
+        lineagePolicy: body.lineagePolicy,
+      });
       const tracker = getOrCreateHookTracker(body.sessionId);
       const obs = tracker.observeResponseTexts(
         { toolName: body.toolName || "hook", sensitivePath: body.sensitivePath },
         body.texts.filter((t): t is string => typeof t === "string"),
       );
-      const summary = tracker.getSummary();
+      const ownSummary = tracker.getSummary();
+      if (ownSummary.tainted) {
+        lineageGraph.markSessionTainted(body.sessionId, true, body.cwd);
+      }
+      const summary = getEffectiveHookTaintSummary(body.sessionId, lineage.ancestors);
       ingestTelemetry({
         sessionId: body.sessionId,
         sessionName: body.sessionName || `hook:${body.sessionId.slice(0, 12)}`,
         transport: "hook",
         mode: "block",
         taint: summary,
+        lineage,
       });
-      sendJson(res, 200, { ok: true, addedCount: obs.addedCount, sourceLabel: obs.sourceLabel, summary });
+      sendJson(res, 200, { ok: true, addedCount: obs.addedCount, sourceLabel: obs.sourceLabel, summary, lineage });
       return;
     }
 
@@ -1299,10 +1372,38 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonServe
         sendJson(res, 400, { error: "Missing sessionId" });
         return;
       }
-      const tracker = getOrCreateHookTracker(body.sessionId);
-      const matches = tracker.checkOutboundArguments(body.args);
-      const summary = tracker.getSummary();
-      sendJson(res, 200, { ok: true, matches, summary });
+      let lineage = lineageGraph.resolveSession({
+        sessionId: body.sessionId,
+        explicitParentId: body.parentSessionId,
+        parentToolUseId: body.parentToolUseId,
+        envParentId: body.envParentId,
+        envCeiling: body.envCeiling,
+        cwd: body.cwd,
+        agentRole: body.agentRole,
+        baseRuntime: body.runtimePolicy,
+        lineagePolicy: body.lineagePolicy,
+      });
+      const chainIds = [...lineage.ancestors.filter((id) => id && id !== body.sessionId), body.sessionId];
+      const chain = chainIds.map((id) => ({ sessionId: id, tracker: getOrCreateHookTracker(id) }));
+      const matches = body.skipTaintCheck
+        ? []
+        : checkOutboundAcrossLineageTrackers(chain, body.sessionId, body.args);
+      if (body.delegation && matches.length === 0) {
+        lineageGraph.registerHandoff({
+          parentSessionId: body.sessionId,
+          cwd: body.cwd,
+          toolUseId: body.delegation.toolUseId,
+          targetRole: body.delegation.targetRole,
+          targetType: body.delegation.targetType,
+          targetSubsessionId: body.delegation.targetSubsessionId,
+          spawnCount: body.delegation.spawnCount,
+          baseRuntime: body.runtimePolicy,
+          lineagePolicy: body.lineagePolicy,
+        });
+        lineage = lineageGraph.getSummary(body.sessionId);
+      }
+      const summary = getEffectiveHookTaintSummary(body.sessionId, lineage.ancestors);
+      sendJson(res, 200, { ok: true, matches, summary, lineage });
       return;
     }
 

@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { CapabilityCeiling, LineagePolicyConfig, LineageSummary } from "../core/lineage";
+import type { RuntimePolicyConfig } from "../core/policy";
 import type { TaintMatch, TaintSummary } from "../core/taint";
 import type { Severity } from "../core/types";
 import type { WrapAuditEvent, WrapMode } from "./stdio-firewall";
@@ -53,6 +55,7 @@ export interface DaemonTelemetryPayload {
   mode: WrapMode;
   event?: WrapAuditEvent;
   taint?: TaintSummary;
+  lineage?: LineageSummary;
 }
 
 export interface HookTaintObserveRequest {
@@ -61,6 +64,14 @@ export interface HookTaintObserveRequest {
   toolName: string;
   sensitivePath?: string;
   texts: string[];
+  parentSessionId?: string;
+  parentToolUseId?: string;
+  envParentId?: string;
+  envCeiling?: CapabilityCeiling;
+  agentRole?: string;
+  cwd?: string;
+  lineagePolicy?: LineagePolicyConfig;
+  runtimePolicy?: RuntimePolicyConfig;
 }
 
 export interface HookTaintObserveResponse {
@@ -68,6 +79,7 @@ export interface HookTaintObserveResponse {
   addedCount: number;
   sourceLabel?: string;
   summary?: TaintSummary;
+  lineage?: LineageSummary;
 }
 
 export interface HookTaintCheckRequest {
@@ -75,12 +87,29 @@ export interface HookTaintCheckRequest {
   sessionName: string;
   toolName: string;
   args: unknown;
+  skipTaintCheck?: boolean;
+  parentSessionId?: string;
+  parentToolUseId?: string;
+  envParentId?: string;
+  envCeiling?: CapabilityCeiling;
+  agentRole?: string;
+  cwd?: string;
+  delegation?: {
+    toolUseId?: string;
+    targetRole?: string;
+    targetType?: string;
+    targetSubsessionId?: string;
+    spawnCount?: number;
+  };
+  lineagePolicy?: LineagePolicyConfig;
+  runtimePolicy?: RuntimePolicyConfig;
 }
 
 export interface HookTaintCheckResponse {
   ok: boolean;
   matches: TaintMatch[];
   summary?: TaintSummary;
+  lineage?: LineageSummary;
 }
 
 export function defaultDaemonStatePath(): string {
@@ -227,6 +256,7 @@ export class DaemonClient {
         addedCount: typeof data.addedCount === "number" ? data.addedCount : 0,
         sourceLabel: data.sourceLabel,
         summary: data.summary,
+        lineage: data.lineage,
       };
     } catch {
       return { ok: false, addedCount: 0 };
@@ -265,6 +295,7 @@ export class DaemonClient {
         ok: true,
         matches: Array.isArray(data.matches) ? data.matches : [],
         summary: data.summary,
+        lineage: data.lineage,
       };
     } catch {
       return { ok: false, matches: [] };

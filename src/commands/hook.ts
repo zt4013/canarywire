@@ -5,6 +5,17 @@ import type { DlpAction, DlpCustomPattern } from "../core/dlp";
 import { formatHookOutput, normalizeHookInput } from "../core/hook-adapter";
 import type { HookClientKind, NormalizedHookEvent } from "../core/hook-adapter";
 import { scanInjection } from "../core/injection";
+import {
+  BlindLineageStore,
+  detectSubagentDelegation,
+  ENV_CAP_CEILING,
+  ENV_PARENT_SESSION,
+  inspectCapabilityCeiling,
+  loadOrCreateLineageHmacKey,
+  strictestWrapMode,
+  verifyCapabilityToken,
+} from "../core/lineage";
+import type { CapabilityCeiling, LineagePolicyConfig, LineageSummary } from "../core/lineage";
 import { inspectToolPathAccess } from "../core/path-guard";
 import { discoverConfigPath, loadConfigFile } from "../core/policy";
 import type { RuntimePolicyConfig } from "../core/policy";
@@ -40,6 +51,7 @@ export interface HookOptions {
   shellGuard?: boolean;
   pathGuard?: boolean;
   runtimePolicy?: RuntimePolicyConfig;
+  lineagePolicy?: LineagePolicyConfig;
   configPath?: string;
   noConfig?: boolean;
   webhooks?: WebhookEndpointSpec[];
@@ -55,12 +67,14 @@ export interface HookOptions {
   quiet?: boolean;
   cwd?: string;
   home?: string;
+  env?: NodeJS.ProcessEnv;
   stderr?: NodeJS.WritableStream;
   onAudit?: (event: WrapAuditEvent) => void;
 }
 
 export interface HookEvaluationResult {
   event: NormalizedHookEvent;
+  lineage?: LineageSummary;
   allowed: boolean;
   reason?: string;
   warningContext?: string;
@@ -121,6 +135,29 @@ export async function evaluateHookEvent(
   }
   const effectiveRuntimePolicy: RuntimePolicyConfig | undefined =
     opts.runtimePolicy ?? loadedConfig?.config.runtime;
+  const effectiveLineagePolicy: LineagePolicyConfig | undefined =
+    opts.lineagePolicy ?? loadedConfig?.config.lineage;
+
+  const env = opts.env ?? process.env;
+  const rawEnvParent =
+    typeof env[ENV_PARENT_SESSION] === "string" ? env[ENV_PARENT_SESSION]!.trim() || undefined : undefined;
+  const rawCapToken =
+    typeof env[ENV_CAP_CEILING] === "string" ? env[ENV_CAP_CEILING]!.trim() || undefined : undefined;
+  let envParentId = rawEnvParent;
+  let envCeiling: CapabilityCeiling | undefined;
+  let envAgentRole: string | undefined;
+  let tamperedCapToken = false;
+  if (rawCapToken) {
+    const verified = verifyCapabilityToken(rawCapToken, loadOrCreateLineageHmacKey(opts.taintKeyPath));
+    if (verified) {
+      envParentId = verified.parentSessionId || rawEnvParent;
+      envCeiling = verified.ceiling;
+      envAgentRole = verified.agentRole;
+    } else {
+      tamperedCapToken = true;
+    }
+  }
+  const effectiveAgentRole = event.agentRole ?? envAgentRole;
 
   const combinedWebhooks: WebhookEndpointSpec[] = [
     ...(loadedConfig?.config.alerts?.webhooks ?? []),
@@ -149,6 +186,11 @@ export async function evaluateHookEvent(
     keyPath: opts.taintKeyPath,
   });
 
+  const blindLineageStore = new BlindLineageStore({
+    sessionsDir: opts.sessionsDir,
+    keyPath: opts.taintKeyPath,
+  });
+
   const auditLogPath = opts.auditLogPath ? resolve(opts.auditLogPath) : undefined;
   if (auditLogPath) {
     mkdirSync(dirname(auditLogPath), { recursive: true });
@@ -156,6 +198,8 @@ export async function evaluateHookEvent(
 
   const auditEvents: WrapAuditEvent[] = [];
   let latestTaintSummary = undefined as ReturnType<BlindTaintSessionStore["getSummary"]> | undefined;
+  let resolvedLineage: LineageSummary | undefined;
+  let effectiveMode: WrapMode = mode;
 
   const emitAudit = (ev: Omit<WrapAuditEvent, "ts">): void => {
     const full: WrapAuditEvent = { ts: new Date().toISOString(), ...ev };
@@ -165,9 +209,10 @@ export async function evaluateHookEvent(
       sessionId: event.sessionId,
       sessionName,
       transport: "hook",
-      mode,
+      mode: effectiveMode,
       event: full,
       taint: latestTaintSummary,
+      lineage: resolvedLineage,
     });
     if (webhookDispatcher?.enabled) {
       pendingWebhooks.push(
@@ -213,9 +258,18 @@ export async function evaluateHookEvent(
         toolName: event.toolName,
         sensitivePath,
         texts: event.responseTexts,
+        parentSessionId: event.parentSessionId,
+        parentToolUseId: event.parentToolUseId,
+        envParentId,
+        envCeiling,
+        agentRole: effectiveAgentRole,
+        cwd: effectiveCwd,
+        lineagePolicy: effectiveLineagePolicy,
+        runtimePolicy: effectiveRuntimePolicy,
       });
 
       if (daemonObs.ok) {
+        resolvedLineage = daemonObs.lineage;
         latestTaintSummary = daemonObs.summary;
         if (daemonObs.addedCount > 0) {
           emitAudit({
@@ -228,13 +282,27 @@ export async function evaluateHookEvent(
           });
         }
       } else {
+        resolvedLineage = blindLineageStore.resolveSession({
+          sessionId: event.sessionId,
+          explicitParentId: event.parentSessionId,
+          parentToolUseId: event.parentToolUseId,
+          envParentId,
+          envCeiling,
+          cwd: effectiveCwd,
+          agentRole: effectiveAgentRole,
+          baseRuntime: effectiveRuntimePolicy,
+          lineagePolicy: effectiveLineagePolicy,
+        });
         const localObs = blindStore.observeResponseTexts(
           event.sessionId,
           event.toolName,
           sensitivePath,
           event.responseTexts,
         );
-        latestTaintSummary = localObs.summary;
+        if (localObs.summary.tainted) {
+          blindLineageStore.markSessionTainted(event.sessionId, true, effectiveCwd);
+        }
+        latestTaintSummary = blindStore.getEffectiveSummary(event.sessionId, resolvedLineage.ancestors);
         if (localObs.addedCount > 0) {
           emitAudit({
             kind: "taint-source",
@@ -296,6 +364,7 @@ export async function evaluateHookEvent(
     if (pendingWebhooks.length > 0) await Promise.allSettled(pendingWebhooks);
     return {
       event,
+      ...(resolvedLineage ? { lineage: resolvedLineage } : {}),
       allowed: true,
       warningContext,
       auditEvents,
@@ -303,7 +372,7 @@ export async function evaluateHookEvent(
     };
   }
 
-  // --- PRE PHASE: evaluate Self-Tamper / Path Guard, Shell Guard, Outbound DLP, and Cross-Tool Taint ---
+  // --- PRE PHASE: evaluate Lineage Capability Ceiling, Self-Tamper / Path Guard, Shell Guard, DLP, and Transitive Taint ---
   const violations: Array<{
     kind: WrapAuditEvent["kind"];
     severity: WrapAuditEvent["severity"];
@@ -311,7 +380,116 @@ export async function evaluateHookEvent(
     detail: string;
   }> = [];
 
-  // 0) Self-Tamper & Runtime Path Capability Guard (runs on both Read & Write structured tools)
+  if (tamperedCapToken) {
+    violations.push({
+      kind: "lineage-capability",
+      severity: "critical",
+      summary: `Rejected tampered or expired ${ENV_CAP_CEILING} capability token`,
+      detail: `Process environment carried an invalid HMAC-SHA256 capability ceiling token (fail-closed)`,
+    });
+  }
+
+  const localReadOnly = isPureLocalReadTool(event);
+  const delegation = detectSubagentDelegation({
+    toolName: event.toolName,
+    toolInput: event.toolInput,
+  });
+
+  // Resolve multi-agent session lineage + evaluate transitive / swarm split-exfil taint in a single pass
+  const daemonCheck = await daemonClient.checkHookTaint({
+    sessionId: event.sessionId,
+    sessionName,
+    toolName: event.toolName,
+    args: event.toolInput,
+    skipTaintCheck: !taintEnabled || localReadOnly,
+    parentSessionId: event.parentSessionId,
+    parentToolUseId: event.parentToolUseId,
+    envParentId,
+    envCeiling,
+    agentRole: effectiveAgentRole,
+    cwd: effectiveCwd,
+    delegation: delegation.isDelegation
+      ? {
+          toolUseId: event.toolUseId,
+          targetRole: delegation.targetRole,
+          targetType: delegation.targetType,
+          targetSubsessionId: delegation.targetSubsessionId,
+          spawnCount: delegation.spawnCount,
+        }
+      : undefined,
+    lineagePolicy: effectiveLineagePolicy,
+    runtimePolicy: effectiveRuntimePolicy,
+  });
+
+  let taintMatches = daemonCheck.matches;
+  if (daemonCheck.ok) {
+    resolvedLineage = daemonCheck.lineage;
+    latestTaintSummary = daemonCheck.summary;
+  } else {
+    resolvedLineage = blindLineageStore.resolveSession({
+      sessionId: event.sessionId,
+      explicitParentId: event.parentSessionId,
+      parentToolUseId: event.parentToolUseId,
+      envParentId,
+      envCeiling,
+      cwd: effectiveCwd,
+      agentRole: effectiveAgentRole,
+      baseRuntime: effectiveRuntimePolicy,
+      lineagePolicy: effectiveLineagePolicy,
+    });
+    taintMatches =
+      taintEnabled && !localReadOnly
+        ? blindStore.checkOutboundAcrossLineage(event.sessionId, resolvedLineage.ancestors, event.toolInput)
+        : [];
+    if (delegation.isDelegation && taintMatches.length === 0 && !tamperedCapToken) {
+      blindLineageStore.registerHandoff({
+        parentSessionId: event.sessionId,
+        cwd: effectiveCwd,
+        toolUseId: event.toolUseId,
+        targetRole: delegation.targetRole,
+        targetType: delegation.targetType,
+        targetSubsessionId: delegation.targetSubsessionId,
+        spawnCount: delegation.spawnCount,
+        baseRuntime: effectiveRuntimePolicy,
+        lineagePolicy: effectiveLineagePolicy,
+      });
+      resolvedLineage = blindLineageStore.getSummary(event.sessionId);
+    }
+    latestTaintSummary = blindStore.getEffectiveSummary(event.sessionId, resolvedLineage.ancestors);
+  }
+
+  effectiveMode = strictestWrapMode(mode, resolvedLineage?.ceiling?.mode) ?? mode;
+  const effectiveDlp: DlpAction =
+    opts.dlp ??
+    (effectiveMode === "block" || effectiveMode === "prompt"
+      ? "block"
+      : effectiveMode === "audit"
+        ? "audit"
+        : "block");
+
+  // 0a) Monotonic Subagent Capability Ceiling Guard (`C_child = C_parent ⊓ C_role`)
+  if (resolvedLineage?.ceiling) {
+    const capHits = inspectCapabilityCeiling({
+      toolName: event.toolName,
+      toolInput: event.toolInput,
+      targetPaths: event.targetPaths,
+      shellCommand: event.shellCommand,
+      ceiling: resolvedLineage.ceiling,
+      agentRole: resolvedLineage.agentRole,
+      cwd: effectiveCwd,
+      home: opts.home,
+    });
+    for (const hit of capHits) {
+      violations.push({
+        kind: "lineage-capability",
+        severity: hit.severity,
+        summary: hit.summary,
+        detail: hit.detail,
+      });
+    }
+  }
+
+  // 0b) Self-Tamper & Runtime Path Capability Guard (runs on both Read & Write structured tools)
   if (pathGuardEnabled || effectiveRuntimePolicy) {
     const pathHits = inspectToolPathAccess(event.toolName, event.toolInput, {
       cwd: effectiveCwd,
@@ -342,10 +520,8 @@ export async function evaluateHookEvent(
     }
   }
 
-  const localReadOnly = isPureLocalReadTool(event);
-
   // 2) Outbound Argument DLP
-  if (dlp !== "off" && !localReadOnly) {
+  if (effectiveDlp !== "off" && !localReadOnly) {
     const dlpHits = scanArgumentsForDlp(event.toolInput, {
       customPatterns: opts.dlpPatterns,
     });
@@ -362,36 +538,25 @@ export async function evaluateHookEvent(
     }
   }
 
-  // 3) Cross-Tool & Split-Exfil Taint Check
-  if (taintEnabled && !localReadOnly) {
-    const daemonCheck = await daemonClient.checkHookTaint({
-      sessionId: event.sessionId,
-      sessionName,
-      toolName: event.toolName,
-      args: event.toolInput,
+  // 3) Cross-Tool, Transitive Ancestor & Swarm Split-Exfil Taint Check
+  if (taintEnabled && !localReadOnly && taintMatches.length > 0) {
+    const first = taintMatches[0]!;
+    const inheritedSuffix = first.inheritedFromSessionId
+      ? ` [inherited from ancestor session ${first.inheritedFromSessionId.slice(0, 12)}]`
+      : "";
+    violations.push({
+      kind: "taint-exfil",
+      severity: "critical",
+      summary: `Taint exfiltration blocked on ${event.toolName} (${first.encoding})`,
+      detail: `Secret from ${first.sourceLabel} (${first.preview}) found at "${first.fieldPath}" via ${first.encoding}${inheritedSuffix}`,
     });
-
-    const matches = daemonCheck.ok
-      ? daemonCheck.matches
-      : blindStore.checkOutboundArguments(event.sessionId, event.toolInput);
-
-    latestTaintSummary = daemonCheck.ok ? daemonCheck.summary : blindStore.getSummary(event.sessionId);
-
-    if (matches.length > 0) {
-      const first = matches[0]!;
-      violations.push({
-        kind: "taint-exfil",
-        severity: "critical",
-        summary: `Taint exfiltration blocked on ${event.toolName} (${first.encoding})`,
-        detail: `Secret from ${first.sourceLabel} (${first.preview}) found at "${first.fieldPath}" via ${first.encoding}`,
-      });
-    }
   }
 
   if (violations.length === 0) {
     const formatted = formatHookOutput(event, { allow: true }, { strictExit: opts.strictExit });
     return {
       event,
+      ...(resolvedLineage ? { lineage: resolvedLineage } : {}),
       allowed: true,
       auditEvents,
       ...formatted,
@@ -404,7 +569,10 @@ export async function evaluateHookEvent(
   );
 
   // Determine enforcement action
-  if (mode === "audit" || (primary.kind === "tool-call-dlp" && dlp === "audit" && violations.length === 1)) {
+  if (
+    effectiveMode === "audit" ||
+    (primary.kind === "tool-call-dlp" && effectiveDlp === "audit" && violations.length === 1)
+  ) {
     for (const v of violations) {
       emitAudit({ ...v, action: "audited", toolName: event.toolName });
     }
@@ -412,13 +580,14 @@ export async function evaluateHookEvent(
     if (pendingWebhooks.length > 0) await Promise.allSettled(pendingWebhooks);
     return {
       event,
+      ...(resolvedLineage ? { lineage: resolvedLineage } : {}),
       allowed: true,
       auditEvents,
       ...formatted,
     };
   }
 
-  if (mode === "prompt") {
+  if (effectiveMode === "prompt") {
     const decision = await daemonClient.requestApproval({
       sessionId: event.sessionId,
       sessionName,
@@ -442,6 +611,7 @@ export async function evaluateHookEvent(
       if (pendingWebhooks.length > 0) await Promise.allSettled(pendingWebhooks);
       return {
         event,
+        ...(resolvedLineage ? { lineage: resolvedLineage } : {}),
         allowed: true,
         auditEvents,
         ...formatted,
@@ -459,6 +629,7 @@ export async function evaluateHookEvent(
 
   return {
     event,
+    ...(resolvedLineage ? { lineage: resolvedLineage } : {}),
     allowed: false,
     reason,
     auditEvents,

@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import type { DlpAction, DlpCustomPattern } from "../core/dlp";
+import type { LineagePolicyConfig } from "../core/lineage";
 import type { LockedToolSnapshot } from "../core/lockfile";
 import type { RuntimePolicyConfig } from "../core/policy";
 import type { TaintSummary } from "../core/taint";
@@ -39,6 +40,7 @@ export interface McpProxyOptions {
   taint?: boolean;
   pathGuard?: boolean;
   runtimePolicy?: RuntimePolicyConfig;
+  lineagePolicy?: LineagePolicyConfig;
   webhookDispatcher?: AlertWebhookDispatcher;
   cwd?: string;
   daemonUrl?: string;
