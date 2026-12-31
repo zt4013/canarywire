@@ -16,7 +16,7 @@
 
 <br />
 
-> **Interactive Companion Game**: Want to hunt hidden Unicode Tags, RFC 8785 MCP rug-pulls, lazy `tools/call` backdoors, rogue X.509 CAs, cross-origin SSE traps, buried `--wall-of-shame` Git history exploits, v2.0.0 confused-deputy `.env` taint chains, v2.1.0 MCP-bypass built-in Bash split-exfil attacks, and v2.2.0 guardrail self-tampering (`-32005`) across a multi-client AI IDE fleet in a playable browser & mobile thriller? **[▶ Play THE LAST PROMPT v2.2.0 (Complete 8-Case Saga · 21 Endings, zero install) →](https://zt4013.github.io/the-last-prompt/)**
+> **Interactive Companion Game**: Want to hunt hidden Unicode Tags, RFC 8785 MCP rug-pulls, lazy `tools/call` backdoors, rogue X.509 CAs, cross-origin SSE traps, buried `--wall-of-shame` Git history exploits, v2.0.0 confused-deputy `.env` taint chains, v2.1.0 MCP-bypass built-in Bash split-exfil, v2.2.0 guardrail self-tampering (`-32005`), and v3.0.0 multi-agent swarm split-exfil + OpenAI Codex `apply_patch` + local `127.0.0.1` semantic judge blocks across a 6-client AI IDE fleet in a playable browser & mobile thriller? **[▶ Play THE LAST PROMPT v3.0.0 (Complete 9-Case Saga · 24 Endings, zero install) →](https://zt4013.github.io/the-last-prompt/)**
 
 <br />
 
