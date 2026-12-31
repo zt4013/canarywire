@@ -46,10 +46,10 @@ const CURL_POST_FILE_RE =
 const ENV_DUMP_RE = /\b(?:env|printenv|export\s+-p|Get-ChildItem\s+Env:|dir\s+env:)\b/i;
 
 const PROTECTED_CONTROL_TARGET_RE =
-  /(?:^|[\s"'`=/\\])(?:\.canarywirerc\.json|canarywire\.lock\.json|canarywire\.baseline\.json|\.canarywire[\\/]|(?:\.claude|\.gemini)[\\/]settings(?:\.local)?\.json|(?:\.cursor|\.windsurf|\.agents?)[\\/]hooks\.json|\.gemini[\\/]config[\\/]hooks\.json|\.codeium[\\/]windsurf[\\/]hooks\.json|\.mcp\.json|(?:\.cursor|\.vscode)[\\/]mcp\.json|\.git[\\/](?:hooks[\\/]|config\b)|\.github[\\/]workflows[\\/]|\.ssh[\\/](?:authorized_keys|config|id_[a-z0-9_]+)|\.(?:zshrc|bashrc|bash_profile|zprofile)\b)/i;
+  /(?:^|[\s"'`=/\\])(?:\.canarywirerc\.json|canarywire\.lock\.json|canarywire\.baseline\.json|\.canarywire[\\/]|(?:\.claude|\.gemini)[\\/]settings(?:\.local)?\.json|(?:\.cursor|\.windsurf|\.agents?|\.codex)[\\/]hooks\.json|\.codex[\\/]config\.toml|\.gemini[\\/]config[\\/]hooks\.json|\.codeium[\\/]windsurf[\\/]hooks\.json|\.mcp\.json|(?:\.cursor|\.vscode)[\\/]mcp\.json|\.git[\\/](?:hooks[\\/]|config\b)|\.github[\\/]workflows[\\/]|\.ssh[\\/](?:authorized_keys|config|id_[a-z0-9_]+)|\.(?:zshrc|bashrc|bash_profile|zprofile)\b)/i;
 
 const SHELL_MUTATION_OP_RE =
-  /(?:^|[^0-9&])>>?\s*(?!\/dev\/null\b|&\d)[^\s|;&]+|\b(?:tee|rm|rmdir|unlink|del|erase|mv|move|cp|copy|chmod|truncate|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item)\b|\b(?:sed|perl)\b[^\n]{0,120}\s-[a-zA-Z]*i\b|\bdd\b[^\n]{0,120}\bof=|\b(?:node|python3?)\b[^\n]{0,200}\b(?:writeFileSync|writeFile|unlinkSync|rmSync|open\s*\([^)]*['"][wa])/i;
+  /(?:^|[^0-9&])>>?\s*(?!\/dev\/null\b|&\d)[^\s|;&]+|\b(?:tee|rm|rmdir|unlink|del|erase|mv|move|cp|copy|chmod|truncate|apply_patch|patch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item)\b|\bgit\s+apply\b|\b(?:sed|perl)\b[^\n]{0,120}\s-[a-zA-Z]*i\b|\bdd\b[^\n]{0,120}\bof=|\b(?:node|python3?)\b[^\n]{0,200}\b(?:writeFileSync|writeFile|unlinkSync|rmSync|open\s*\([^)]*['"][wa])/i;
 
 const URL_RE = /\bhttps?:\/\/([^\s"'`<>]+)/gi;
 

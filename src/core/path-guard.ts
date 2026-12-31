@@ -89,6 +89,12 @@ export const PROTECTED_WRITE_RULE_GROUPS: readonly ProtectedRuleGroup[] = [
       "**/.agents/hooks.json",
       "**/.agent/hooks.json",
       "~/.gemini/config/hooks.json",
+      ".codex/hooks.json",
+      "**/.codex/hooks.json",
+      "~/.codex/hooks.json",
+      ".codex/config.toml",
+      "**/.codex/config.toml",
+      "~/.codex/config.toml",
       ".mcp.json",
       "**/.mcp.json",
       ".cursor/mcp.json",
@@ -144,6 +150,7 @@ const WRITE_TOOL_NAMES = new Set([
   "replace",
   "replace_file_content",
   "multi_replace_file_content",
+  "apply_patch",
   "patch_file",
   "append_file",
   "delete_file",
@@ -195,17 +202,71 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 /**
+ * Parse file paths touched by OpenAI Codex V4A `apply_patch` payloads
+ * (`*** Add File:`, `*** Update File:`, `*** Delete File:`, `*** Move to:`)
+ * as well as standard unified diff headers (`--- a/...`, `+++ b/...`).
+ */
+export function extractApplyPatchPaths(patchText: string): string[] {
+  if (!patchText || typeof patchText !== "string") return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: string | undefined): void => {
+    if (!raw) return;
+    const cleaned = raw.trim().replace(/^["']|["']$/g, "");
+    if (!cleaned || cleaned === "/dev/null" || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    out.push(cleaned);
+  };
+
+  for (const rawLine of patchText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const codexFile = line.match(/^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+?)\s*$/);
+    if (codexFile) {
+      push(codexFile[1]);
+      continue;
+    }
+
+    const codexMove = line.match(/^\*{3}\s+Move\s+to:\s*(.+?)\s*$/);
+    if (codexMove) {
+      push(codexMove[1]);
+      continue;
+    }
+
+    const unified = line.match(/^(?:\+{3}|-{3})\s+([^\t]+?)(?:\t.*)?$/);
+    if (unified) {
+      let candidate = unified[1]!.trim();
+      if (candidate === "/dev/null") continue;
+      if (candidate.startsWith("a/") || candidate.startsWith("b/")) {
+        candidate = candidate.slice(2);
+      }
+      push(candidate);
+    }
+  }
+
+  return out;
+}
+
+/**
  * Classify a tool call and extract its read/write target paths.
  */
 export function extractToolPathOperations(
   toolName: string,
   args: unknown,
 ): Array<{ operation: PathAccessOperation; rawPath: string }> {
-  if (!isRecord(args)) return [];
   const lower = toolName.trim().toLowerCase();
 
   // Strip optional MCP server prefix (e.g. "filesystem__write_file" or "mcp__fs__edit_file")
   const baseTool = lower.includes("__") ? lower.slice(lower.lastIndexOf("__") + 2) : lower;
+
+  if (typeof args === "string") {
+    if (baseTool === "apply_patch" || baseTool === "patch_file") {
+      return extractApplyPatchPaths(args).map((rawPath) => ({ operation: "write", rawPath }));
+    }
+    return [];
+  }
+  if (!isRecord(args)) return [];
 
   const isWriteTool = WRITE_TOOL_NAMES.has(baseTool);
   const isReadTool = READ_TOOL_NAMES.has(baseTool);
@@ -236,6 +297,17 @@ export function extractToolPathOperations(
       add("write", args[k]);
     }
     return ops;
+  }
+
+  if (baseTool === "apply_patch" || baseTool === "patch_file") {
+    for (const k of ["patch", "input", "diff", "content", "command", "cmd"]) {
+      const val = args[k];
+      if (typeof val === "string") {
+        for (const p of extractApplyPatchPaths(val)) {
+          add("write", p);
+        }
+      }
+    }
   }
 
   const operation: PathAccessOperation = isWriteTool ? "write" : "read";

@@ -2,8 +2,16 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { discoverMachine, discoverTarget, readTextFile } from "../adapters/discover";
-import { parseJsonc } from "../adapters/parsers";
+import { discoverMachine, discoverTarget, readTextFile, resolveCodexHome } from "../adapters/discover";
+import {
+  formatTomlString,
+  formatTomlStringArray,
+  parseJsonc,
+  parseToml,
+  splitTomlDotted,
+  stripTomlComment,
+  tomlBracketBalance,
+} from "../adapters/parsers";
 import type { HookConcreteClient } from "../core/hook-adapter";
 import { HOOK_CONCRETE_CLIENTS } from "../core/hook-adapter";
 import {
@@ -53,9 +61,9 @@ export interface InitOptions {
   launcher?: WrapLauncher;
   /** Severity threshold for pre-commit scan (default: "high"). */
   failOn?: Severity;
-  /** Install native AI agent hooks for Claude Code, Cursor, Gemini CLI, Windsurf, and/or Antigravity. */
+  /** Install native AI agent hooks for Claude Code, Cursor, Gemini CLI, Windsurf, Antigravity, and/or OpenAI Codex. */
   hooks?: boolean;
-  /** Explicit subset of hook clients to install (or `"all"` for all 5 dialects). */
+  /** Explicit subset of hook clients to install (or `"all"` for all 6 dialects). */
   hookClients?: HookConcreteClient[] | "all";
   /** Register remote HTTP/SSE MCP servers in routes.json and rewrite their URLs to local daemon `/mcp/<slug>`. */
   proxyRemote?: boolean;
@@ -98,11 +106,12 @@ export interface DoctorOptions {
 }
 
 export interface AgentHookRecord {
-  client: "Claude Code" | "Cursor" | "Gemini CLI" | "Windsurf" | "Antigravity";
+  client: "Claude Code" | "Cursor" | "Gemini CLI" | "Windsurf" | "Antigravity" | "Codex";
   path: string;
   status: "installed" | "updated" | "removed" | "unchanged" | "not-installed";
   events: string[];
   backupPath?: string;
+  note?: string;
 }
 
 export interface RemoteRouteActionRecord {
@@ -263,6 +272,7 @@ function discoverProjectConfigs(cwd: string): { client: string; path: string }[]
     { client: "Cursor", path: join(cwd, ".cursor", "mcp.json") },
     { client: "VS Code", path: join(cwd, ".vscode", "mcp.json") },
     { client: "Gemini / Antigravity", path: join(cwd, ".gemini", "settings.json") },
+    { client: "Codex", path: join(cwd, ".codex", "config.toml") },
   ];
   return candidates.filter((c) => existsSync(c.path));
 }
@@ -989,9 +999,142 @@ function removeAntigravityHooksFile(
   return { client: "Antigravity", path: shown, status: "removed", events: [...removedEvents] };
 }
 
+const CODEX_HOOK_TRUST_NOTE =
+  "Run `/hooks` inside Codex CLI once to review & trust hooks.json (ensure `[features] hooks = true` in config.toml)";
+
+function installCodexHooksFile(
+  filePath: string,
+  opts: { mode: WrapMode; launcher: WrapLauncher; dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  const cmd = buildAgentHookCommand("codex", opts.mode, opts.launcher);
+  let root: Record<string, unknown> = {};
+  const existed = existsSync(filePath);
+  if (existed) {
+    try {
+      const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+      if (isObject(parsed)) root = parsed;
+    } catch {
+      return { client: "Codex", path: shown, status: "unchanged", events: [] };
+    }
+  }
+
+  const hooksObj: Record<string, unknown> = isObject(root["hooks"]) ? { ...root["hooks"] } : {};
+  const targetEvents = ["PreToolUse", "PostToolUse"];
+  let changed = false;
+
+  for (const evName of targetEvents) {
+    const existingList = Array.isArray(hooksObj[evName]) ? [...(hooksObj[evName] as unknown[])] : [];
+    const alreadyPresent = existingList.some((entry) => {
+      if (!isObject(entry)) return false;
+      if (isCanaryWireHookCommand(entry["command"])) return true;
+      const inner = Array.isArray(entry["hooks"]) ? entry["hooks"] : [];
+      return inner.some((h) => isObject(h) && isCanaryWireHookCommand(h["command"]));
+    });
+    if (!alreadyPresent) {
+      existingList.push({
+        matcher: "*",
+        hooks: [{ type: "command", command: cmd }],
+      });
+      hooksObj[evName] = existingList;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return {
+      client: "Codex",
+      path: shown,
+      status: "unchanged",
+      events: targetEvents,
+    };
+  }
+
+  root["hooks"] = hooksObj;
+  const backupFile = `${filePath}.canarywire.bak`;
+  let backupShown: string | undefined;
+  if (!opts.dryRun) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    if (existed && !existsSync(backupFile)) {
+      copyFileSync(filePath, backupFile);
+      backupShown = opts.display(backupFile);
+    }
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  } else if (existed && !existsSync(backupFile)) {
+    backupShown = opts.display(backupFile);
+  }
+
+  return {
+    client: "Codex",
+    path: shown,
+    status: existed ? "updated" : "installed",
+    events: targetEvents,
+    note: CODEX_HOOK_TRUST_NOTE,
+    ...(backupShown ? { backupPath: backupShown } : {}),
+  };
+}
+
+function removeCodexHooksFile(
+  filePath: string,
+  opts: { dryRun: boolean; display: (p: string) => string },
+): AgentHookRecord {
+  const shown = opts.display(filePath);
+  if (!existsSync(filePath)) {
+    return { client: "Codex", path: shown, status: "not-installed", events: [] };
+  }
+  let root: Record<string, unknown>;
+  try {
+    const parsed = parseJsonc(readTextFile(filePath, 4 * 1024 * 1024) ?? "{}");
+    if (!isObject(parsed) || !isObject(parsed["hooks"])) {
+      return { client: "Codex", path: shown, status: "not-installed", events: [] };
+    }
+    root = parsed;
+  } catch {
+    return { client: "Codex", path: shown, status: "not-installed", events: [] };
+  }
+
+  const hooksObj = { ...(root["hooks"] as Record<string, unknown>) };
+  const removedEvents: string[] = [];
+
+  for (const evName of ["PreToolUse", "PostToolUse", "UserPromptSubmit"]) {
+    const list = hooksObj[evName];
+    if (!Array.isArray(list)) continue;
+    const filtered = list.filter((entry) => {
+      if (!isObject(entry)) return true;
+      if (isCanaryWireHookCommand(entry["command"])) return false;
+      if (Array.isArray(entry["hooks"])) {
+        const inner = entry["hooks"].filter((h) => !(isObject(h) && isCanaryWireHookCommand(h["command"])));
+        if (inner.length !== entry["hooks"].length) {
+          if (inner.length === 0) return false;
+          entry["hooks"] = inner;
+        }
+      }
+      return true;
+    });
+    if (filtered.length !== list.length) {
+      removedEvents.push(evName);
+      if (filtered.length === 0) delete hooksObj[evName];
+      else hooksObj[evName] = filtered;
+    }
+  }
+
+  if (removedEvents.length === 0) {
+    return { client: "Codex", path: shown, status: "not-installed", events: [] };
+  }
+
+  if (Object.keys(hooksObj).length === 0) delete root["hooks"];
+  else root["hooks"] = hooksObj;
+
+  if (!opts.dryRun) {
+    writeFileSync(filePath, JSON.stringify(root, null, 2) + "\n", "utf8");
+  }
+  return { client: "Codex", path: shown, status: "removed", events: removedEvents };
+}
+
 function resolveTargetHookClients(opts: {
   targetDir: string;
   home: string;
+  env: NodeJS.ProcessEnv;
   global: boolean;
   hookClients?: HookConcreteClient[] | "all";
 }): HookConcreteClient[] {
@@ -1001,7 +1144,7 @@ function resolveTargetHookClients(opts: {
   if (Array.isArray(opts.hookClients) && opts.hookClients.length > 0) {
     return [...new Set(opts.hookClients)];
   }
-  // Default smart detection: always include Claude Code & Cursor, plus any detected Gemini CLI / Windsurf / Antigravity workspace or global folder
+  // Default smart detection: always include Claude Code & Cursor, plus any detected Gemini CLI / Windsurf / Antigravity / Codex workspace or global folder
   const selected = new Set<HookConcreteClient>(["claude", "cursor"]);
   if (existsSync(join(opts.targetDir, ".gemini")) || (opts.global && existsSync(join(opts.home, ".gemini")))) {
     selected.add("gemini");
@@ -1018,6 +1161,10 @@ function resolveTargetHookClients(opts: {
     (opts.global && existsSync(join(opts.home, ".gemini", "config")))
   ) {
     selected.add("antigravity");
+  }
+  const codexHomeDir = resolveCodexHome({ home: opts.home, env: opts.env });
+  if (existsSync(join(opts.targetDir, ".codex")) || (opts.global && existsSync(codexHomeDir))) {
+    selected.add("codex");
   }
   return [...selected];
 }
@@ -1043,6 +1190,391 @@ function getRemoteUrlField(entry: Record<string, unknown>): { key: string; url: 
   return undefined;
 }
 
+type TomlServerMutation =
+  | { kind: "stdio"; command: string; args: string[]; removeEmptyArgsOnUnwrap: boolean }
+  | { kind: "remote"; urlKey: string; newUrl: string };
+
+/**
+ * Surgically rewrite `[mcp_servers.<name>]` entries inside a Codex `config.toml`
+ * file while preserving all comments, blank lines, `[features]`, `[profiles.*]`,
+ * and `[mcp_servers.<name>.env]` sub-tables byte-for-byte.
+ */
+function applyTomlServerMutations(
+  rawText: string,
+  mutations: Map<string, TomlServerMutation>,
+): { updatedText: string; appliedNames: string[] } {
+  const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
+  const hasTrailingNewline = /\r?\n$/.test(rawText);
+  const srcLines = rawText.replace(/\r?\n$/, "").split(/\r?\n/);
+
+  interface SectionSpan {
+    serverName?: string;
+    startLine: number;
+    endLine: number; // exclusive
+  }
+
+  const sections: SectionSpan[] = [];
+  let curStart = 0;
+  let curServer: string | undefined;
+
+  for (let i = 0; i < srcLines.length; i++) {
+    const stripped = stripTomlComment(srcLines[i]!).trim();
+    const headerMatch = stripped.match(/^\[\[?\s*([^\]]+?)\s*\]\]?$/);
+    if (headerMatch) {
+      if (i > curStart || curServer !== undefined) {
+        sections.push({ serverName: curServer, startLine: curStart, endLine: i });
+      }
+      curStart = i;
+      const parts = splitTomlDotted(headerMatch[1]!);
+      if (parts.length === 2 && (parts[0] === "mcp_servers" || parts[0] === "mcpServers")) {
+        curServer = parts[1];
+      } else {
+        curServer = undefined;
+      }
+    }
+  }
+  sections.push({ serverName: curServer, startLine: curStart, endLine: srcLines.length });
+
+  const outLines: string[] = [];
+  const applied = new Set<string>();
+
+  for (const sec of sections) {
+    const mut = sec.serverName ? mutations.get(sec.serverName) : undefined;
+    if (!mut) {
+      for (let i = sec.startLine; i < sec.endLine; i++) outLines.push(srcLines[i]!);
+      continue;
+    }
+
+    // Header line of `[mcp_servers.<name>]`
+    outLines.push(srcLines[sec.startLine]!);
+
+    // Scan key spans inside this table section
+    const bodyLines: string[] = [];
+    let sawCommand = false;
+    let sawArgs = false;
+    let sawUrl = false;
+    let commandInsertIdx = -1;
+    let commandIndent = "";
+
+    for (let i = sec.startLine + 1; i < sec.endLine; i++) {
+      const rawLine = srcLines[i]!;
+      const stripped = stripTomlComment(rawLine).trim();
+      const eq = stripped.indexOf("=");
+      if (eq < 0) {
+        bodyLines.push(rawLine);
+        continue;
+      }
+
+      const keyParts = splitTomlDotted(stripped.slice(0, eq).trim());
+      const indentMatch = rawLine.match(/^(\s*)/);
+      const indent = indentMatch?.[1] ?? "";
+
+      // Consume full multi-line array / inline-table value span
+      let valAcc = stripped.slice(eq + 1).trim();
+      const spanLines = [rawLine];
+      while (tomlBracketBalance(valAcc) > 0 && i + 1 < sec.endLine) {
+        i++;
+        spanLines.push(srcLines[i]!);
+        valAcc += " " + stripTomlComment(srcLines[i]!).trim();
+      }
+
+      if (mut.kind === "stdio" && keyParts.length === 1 && keyParts[0] === "command") {
+        sawCommand = true;
+        commandIndent = indent;
+        bodyLines.push(`${indent}command = ${formatTomlString(mut.command)}`);
+        commandInsertIdx = bodyLines.length;
+        applied.add(sec.serverName!);
+        continue;
+      }
+
+      if (mut.kind === "stdio" && keyParts.length === 1 && keyParts[0] === "args") {
+        sawArgs = true;
+        if (mut.removeEmptyArgsOnUnwrap && mut.args.length === 0) {
+          // Drop injected empty args line to restore clean command-only TOML block
+        } else {
+          bodyLines.push(`${indent}args = ${formatTomlStringArray(mut.args)}`);
+        }
+        applied.add(sec.serverName!);
+        continue;
+      }
+
+      if (mut.kind === "remote" && keyParts.length === 1 && keyParts[0] === mut.urlKey) {
+        sawUrl = true;
+        bodyLines.push(`${indent}${mut.urlKey} = ${formatTomlString(mut.newUrl)}`);
+        applied.add(sec.serverName!);
+        continue;
+      }
+
+      bodyLines.push(...spanLines);
+    }
+
+    if (mut.kind === "stdio" && sawCommand && !sawArgs && !(mut.removeEmptyArgsOnUnwrap && mut.args.length === 0)) {
+      const insertAt = commandInsertIdx >= 0 ? commandInsertIdx : bodyLines.length;
+      bodyLines.splice(insertAt, 0, `${commandIndent}args = ${formatTomlStringArray(mut.args)}`);
+    }
+
+    if (mut.kind === "remote" && !sawUrl) {
+      // Unchanged if url was defined via unsupported top-level dotted syntax
+    }
+
+    outLines.push(...bodyLines);
+  }
+
+  const updatedText = outLines.join(eol) + (hasTrailingNewline ? eol : "");
+  return { updatedText, appliedNames: [...applied] };
+}
+
+function transformTomlConfigFile(
+  filePath: string,
+  client: string,
+  direction: "wrap" | "unwrap",
+  opts: {
+    mode: WrapMode;
+    launcher: WrapLauncher;
+    isolate?: boolean;
+    proxyRemote?: boolean;
+    daemonPort?: number;
+    routesPath?: string;
+    dryRun: boolean;
+    display: (p: string) => string;
+    remoteRouteResults?: RemoteRouteActionRecord[];
+  },
+): ConfigTransformRecord {
+  const shownPath = opts.display(filePath);
+  const rawText = readTextFile(filePath, 8 * 1024 * 1024);
+  if (rawText === undefined || rawText.trim() === "") {
+    return {
+      path: shownPath,
+      client,
+      action: "skipped",
+      serversChanged: [],
+      alreadyWrapped: 0,
+      skippedReason: "empty or unreadable config",
+    };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseToml(rawText) as Record<string, unknown>;
+  } catch (e) {
+    return {
+      path: shownPath,
+      client,
+      action: "skipped",
+      serversChanged: [],
+      alreadyWrapped: 0,
+      skippedReason: `TOML parse error: ${(e as Error).message}`,
+    };
+  }
+
+  const containers: Record<string, unknown>[] = [];
+  if (isObject(parsed["mcp_servers"])) containers.push(parsed["mcp_servers"]);
+  if (isObject(parsed["mcpServers"])) containers.push(parsed["mcpServers"]);
+
+  if (containers.length === 0) {
+    return {
+      path: shownPath,
+      client,
+      action: "unchanged",
+      serversChanged: [],
+      alreadyWrapped: 0,
+    };
+  }
+
+  const mutations = new Map<string, TomlServerMutation>();
+  const pendingRoutes: Array<
+    | { op: "upsert"; slug: string; upstreamUrl: string; headers?: Record<string, string>; serverName: string; localUrl: string }
+    | { op: "remove"; slug: string; upstreamUrl: string; serverName: string; localUrl: string }
+  > = [];
+  let alreadyWrapped = 0;
+  const routesPath = opts.routesPath ?? defaultRoutesPath();
+  const daemonPort = opts.daemonPort ?? 8788;
+  const existingRoutes = loadRoutesFile(routesPath);
+  const routeBySlug = new Map(existingRoutes.map((r) => [r.slug, r]));
+
+  for (const container of containers) {
+    for (const [name, entry] of Object.entries(container)) {
+      if (!isObject(entry)) continue;
+      if (entry["disabled"] === true || entry["enabled"] === false) continue;
+      const command = typeof entry["command"] === "string" ? entry["command"] : undefined;
+
+      if (!command) {
+        const remoteField = getRemoteUrlField(entry);
+        if (!remoteField) continue;
+
+        if (direction === "wrap" && opts.proxyRemote) {
+          const alreadyProxied = remoteField.url.match(DAEMON_ROUTE_URL_RE);
+          if (alreadyProxied) {
+            alreadyWrapped += 1;
+            opts.remoteRouteResults?.push({
+              slug: alreadyProxied[1]!,
+              serverName: name,
+              configPath: shownPath,
+              upstreamUrl: routeBySlug.get(alreadyProxied[1]!)?.upstreamUrl ?? remoteField.url,
+              localUrl: remoteField.url,
+              action: "unchanged",
+            });
+            continue;
+          }
+          const slug = sanitizeRouteSlug(name);
+          const localUrl = `http://127.0.0.1:${daemonPort}/mcp/${slug}`;
+          const rawHeaders = isObject(entry["headers"])
+            ? entry["headers"]
+            : isObject(entry["http_headers"])
+              ? entry["http_headers"]
+              : undefined;
+          const headers = rawHeaders
+            ? Object.fromEntries(
+                Object.entries(rawHeaders).filter((kv): kv is [string, string] => typeof kv[1] === "string"),
+              )
+            : undefined;
+          mutations.set(name, { kind: "remote", urlKey: remoteField.key, newUrl: localUrl });
+          pendingRoutes.push({ op: "upsert", slug, upstreamUrl: remoteField.url, headers, serverName: name, localUrl });
+        } else if (direction === "unwrap") {
+          const proxiedMatch = remoteField.url.match(DAEMON_ROUTE_URL_RE);
+          if (!proxiedMatch) continue;
+          const slug = sanitizeRouteSlug(proxiedMatch[1]!);
+          const routeRec = routeBySlug.get(slug);
+          if (!routeRec) continue;
+          mutations.set(name, { kind: "remote", urlKey: remoteField.key, newUrl: routeRec.upstreamUrl });
+          pendingRoutes.push({
+            op: "remove",
+            slug,
+            upstreamUrl: routeRec.upstreamUrl,
+            serverName: name,
+            localUrl: remoteField.url,
+          });
+        }
+        continue;
+      }
+
+      const args = Array.isArray(entry["args"]) ? entry["args"].filter((a): a is string => typeof a === "string") : [];
+      if (direction === "wrap") {
+        if (isWrappedStdioEntry(command, args)) {
+          alreadyWrapped += 1;
+          continue;
+        }
+        const wrapped = wrapStdioEntry(command, args, {
+          mode: opts.mode,
+          launcher: opts.launcher,
+          isolate: opts.isolate,
+        });
+        mutations.set(name, {
+          kind: "stdio",
+          command: wrapped.command,
+          args: wrapped.args,
+          removeEmptyArgsOnUnwrap: false,
+        });
+      } else {
+        const unwrapped = unwrapStdioEntry(command, args);
+        if (!unwrapped) continue;
+        mutations.set(name, {
+          kind: "stdio",
+          command: unwrapped.command,
+          args: unwrapped.args,
+          removeEmptyArgsOnUnwrap: unwrapped.args.length === 0,
+        });
+      }
+    }
+  }
+
+  if (mutations.size === 0) {
+    return {
+      path: shownPath,
+      client,
+      action: "unchanged",
+      serversChanged: [],
+      alreadyWrapped,
+    };
+  }
+
+  const { updatedText, appliedNames } = applyTomlServerMutations(rawText, mutations);
+  if (appliedNames.length === 0) {
+    return {
+      path: shownPath,
+      client,
+      action: "unchanged",
+      serversChanged: [],
+      alreadyWrapped,
+    };
+  }
+
+  // Validate rewritten TOML parses cleanly before committing to disk
+  try {
+    parseToml(updatedText);
+  } catch (e) {
+    return {
+      path: shownPath,
+      client,
+      action: "skipped",
+      serversChanged: [],
+      alreadyWrapped,
+      skippedReason: `TOML rewrite validation failed: ${(e as Error).message}`,
+    };
+  }
+
+  const appliedSet = new Set(appliedNames);
+  for (const pr of pendingRoutes) {
+    if (!appliedSet.has(pr.serverName)) continue;
+    if (pr.op === "upsert") {
+      if (!opts.dryRun) {
+        upsertRoute(
+          {
+            slug: pr.slug,
+            upstreamUrl: pr.upstreamUrl,
+            ...(pr.headers && Object.keys(pr.headers).length > 0 ? { headers: pr.headers } : {}),
+            mode: opts.mode,
+            client,
+            sourceConfig: filePath,
+          },
+          routesPath,
+        );
+      }
+      opts.remoteRouteResults?.push({
+        slug: pr.slug,
+        serverName: pr.serverName,
+        configPath: shownPath,
+        upstreamUrl: pr.upstreamUrl,
+        localUrl: pr.localUrl,
+        action: "proxied",
+      });
+    } else {
+      if (!opts.dryRun) {
+        removeRoute(pr.slug, routesPath);
+      }
+      opts.remoteRouteResults?.push({
+        slug: pr.slug,
+        serverName: pr.serverName,
+        configPath: shownPath,
+        upstreamUrl: pr.upstreamUrl,
+        localUrl: pr.localUrl,
+        action: "restored",
+      });
+    }
+  }
+
+  const backupFile = `${filePath}.canarywire.bak`;
+  let backupShown: string | undefined;
+  if (!opts.dryRun) {
+    if (direction === "wrap" && !existsSync(backupFile)) {
+      copyFileSync(filePath, backupFile);
+      backupShown = opts.display(backupFile);
+    }
+    writeFileSync(filePath, updatedText, "utf8");
+  } else if (direction === "wrap" && !existsSync(backupFile)) {
+    backupShown = opts.display(backupFile);
+  }
+
+  return {
+    path: shownPath,
+    client,
+    action: direction === "wrap" ? "wrapped" : "unwrapped",
+    serversChanged: appliedNames,
+    alreadyWrapped,
+    ...(backupShown ? { backupPath: backupShown } : {}),
+  };
+}
+
 function transformConfigFile(
   filePath: string,
   client: string,
@@ -1061,6 +1593,9 @@ function transformConfigFile(
 ): ConfigTransformRecord {
   const shownPath = opts.display(filePath);
   const ext = extname(filePath).toLowerCase();
+  if (ext === ".toml") {
+    return transformTomlConfigFile(filePath, client, direction, opts);
+  }
   if (ext !== ".json" && ext !== ".jsonc") {
     return {
       path: shownPath,
@@ -1337,9 +1872,11 @@ export function runInit(options: InitOptions = {}): InitReport {
     const selectedClients = resolveTargetHookClients({
       targetDir,
       home,
+      env,
       global: Boolean(options.global),
       hookClients: options.hookClients,
     });
+    const codexHomeDir = resolveCodexHome({ home, env });
     const hookOpts = { mode: wrapMode, launcher, dryRun, display };
     for (const cl of selectedClients) {
       if (cl === "claude") {
@@ -1373,6 +1910,11 @@ export function runInit(options: InitOptions = {}): InitReport {
           agentHooks.push(
             installAntigravityHooksFile(join(home, ".gemini", "config", "hooks.json"), hookOpts),
           );
+        }
+      } else if (cl === "codex") {
+        agentHooks.push(installCodexHooksFile(join(targetDir, ".codex", "hooks.json"), hookOpts));
+        if (options.global) {
+          agentHooks.push(installCodexHooksFile(join(codexHomeDir, "hooks.json"), hookOpts));
         }
       }
     }
@@ -1486,6 +2028,7 @@ export function runUnwrap(options: UnwrapOptions = {}): UnwrapReport {
 
   const agentHooks: AgentHookRecord[] = [];
   if (!options.keepAgentHooks) {
+    const codexHomeDir = resolveCodexHome({ home, env });
     const hookCandidates: Array<{ kind: HookConcreteClient; path: string }> = [
       { kind: "claude", path: join(targetDir, ".claude", "settings.json") },
       { kind: "cursor", path: join(targetDir, ".cursor", "hooks.json") },
@@ -1493,6 +2036,7 @@ export function runUnwrap(options: UnwrapOptions = {}): UnwrapReport {
       { kind: "windsurf", path: join(targetDir, ".windsurf", "hooks.json") },
       { kind: "antigravity", path: join(targetDir, ".agents", "hooks.json") },
       { kind: "antigravity", path: join(targetDir, ".agent", "hooks.json") },
+      { kind: "codex", path: join(targetDir, ".codex", "hooks.json") },
     ];
     if (options.global) {
       hookCandidates.push(
@@ -1501,6 +2045,7 @@ export function runUnwrap(options: UnwrapOptions = {}): UnwrapReport {
         { kind: "gemini", path: join(home, ".gemini", "settings.json") },
         { kind: "windsurf", path: join(home, ".codeium", "windsurf", "hooks.json") },
         { kind: "antigravity", path: join(home, ".gemini", "config", "hooks.json") },
+        { kind: "codex", path: join(codexHomeDir, "hooks.json") },
       );
     }
     const rmOpts = { dryRun, display };
@@ -1514,7 +2059,9 @@ export function runUnwrap(options: UnwrapOptions = {}): UnwrapReport {
               ? removeGeminiHooksFile(c.path, rmOpts)
               : c.kind === "windsurf"
                 ? removeWindsurfHooksFile(c.path, rmOpts)
-                : removeAntigravityHooksFile(c.path, rmOpts);
+                : c.kind === "antigravity"
+                  ? removeAntigravityHooksFile(c.path, rmOpts)
+                  : removeCodexHooksFile(c.path, rmOpts);
       if (rec.status === "removed") agentHooks.push(rec);
     }
   }
@@ -1730,7 +2277,8 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
       : "Not running (start with `canarywire daemon` for live dashboard & `--mode prompt`)",
   });
 
-  // 9. Native AI Agent Hooks (Claude Code / Cursor / Gemini CLI / Windsurf / Antigravity)
+  // 9. Native AI Agent Hooks (Claude Code / Cursor / Gemini CLI / Windsurf / Antigravity / OpenAI Codex)
+  const codexHomeDir = resolveCodexHome({ home, env });
   const claudeHookInstalled =
     hasInstalledAgentHooks(join(cwd, ".claude", "settings.json")) ||
     hasInstalledAgentHooks(join(home, ".claude", "settings.json"));
@@ -1747,12 +2295,16 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     hasInstalledAgentHooks(join(cwd, ".agents", "hooks.json")) ||
     hasInstalledAgentHooks(join(cwd, ".agent", "hooks.json")) ||
     hasInstalledAgentHooks(join(home, ".gemini", "config", "hooks.json"));
+  const codexHookInstalled =
+    hasInstalledAgentHooks(join(cwd, ".codex", "hooks.json")) ||
+    hasInstalledAgentHooks(join(codexHomeDir, "hooks.json"));
   const hookParts: string[] = [];
   if (claudeHookInstalled) hookParts.push("Claude Code: INSTALLED");
   if (cursorHookInstalled) hookParts.push("Cursor: INSTALLED");
   if (geminiHookInstalled) hookParts.push("Gemini CLI: INSTALLED");
   if (windsurfHookInstalled) hookParts.push("Windsurf: INSTALLED");
   if (agyHookInstalled) hookParts.push("Antigravity: INSTALLED");
+  if (codexHookInstalled) hookParts.push("Codex: INSTALLED");
   checks.push({
     id: "agent-hooks",
     label: "Agent Native Hooks",
@@ -1760,10 +2312,12 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     summary:
       hookParts.length > 0
         ? hookParts.join(" · ")
-        : "Not configured (Claude / Cursor / Gemini / Windsurf / Antigravity hooks)",
-    ...(hookParts.length === 0
-      ? { detail: "Run `canarywire init --hooks` to guard built-in Bash / Read / Write tools via `canarywire hook`." }
-      : {}),
+        : "Not configured (Claude / Cursor / Gemini / Windsurf / Antigravity / Codex hooks)",
+    ...(codexHookInstalled
+      ? { detail: CODEX_HOOK_TRUST_NOTE }
+      : hookParts.length === 0
+        ? { detail: "Run `canarywire init --hooks` to guard built-in Bash / Read / Write / apply_patch tools via `canarywire hook`." }
+        : {}),
   });
 
   // 10. Daemon Multi-Upstream Remote Proxy Routes

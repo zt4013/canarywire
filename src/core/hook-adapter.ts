@@ -1,19 +1,22 @@
+import { extractApplyPatchPaths } from "./path-guard";
+
 /**
  * Multi-client AI Agent Hook Protocol Adapter (`src/core/hook-adapter.ts`).
  *
- * Normalizes stdin JSON hook payloads across 5 native hook protocols:
+ * Normalizes stdin JSON hook payloads across 6 native hook protocols:
  * - Claude Code (`PreToolUse` / `PostToolUse`)
  * - Cursor (`beforeShellExecution` / `beforeMCPExecution` / `beforeReadFile` / `afterFileEdit`)
  * - Gemini CLI (`BeforeTool` / `AfterTool` in `.gemini/settings.json`)
  * - Windsurf Cascade (`pre_run_command` / `pre_write_code` / `pre_read_code` / `pre_mcp_tool_use` / `post_*`)
  * - Antigravity (`PreToolUse` / `PostToolUse` camelCase protojson in `.agents/hooks.json`)
+ * - OpenAI Codex (`PreToolUse` / `PostToolUse` in `.codex/hooks.json` & `~/.codex/hooks.json`)
  *
  * Formats allow / deny / warning responses back into each client's exact expected
  * JSON or exit-code contract (including Windsurf's mandatory Exit Code 2 block
  * and Antigravity's strict protojson key validation).
  */
 
-export type HookConcreteClient = "claude" | "cursor" | "gemini" | "windsurf" | "antigravity";
+export type HookConcreteClient = "claude" | "cursor" | "gemini" | "windsurf" | "antigravity" | "codex";
 export type HookClientKind = "auto" | HookConcreteClient;
 
 export const HOOK_CONCRETE_CLIENTS: readonly HookConcreteClient[] = [
@@ -22,6 +25,7 @@ export const HOOK_CONCRETE_CLIENTS: readonly HookConcreteClient[] = [
   "gemini",
   "windsurf",
   "antigravity",
+  "codex",
 ];
 
 export interface NormalizedHookEvent {
@@ -127,11 +131,25 @@ const STRUCTURED_FILE_TOOLS = new Set([
   "replace",
   "replace_file_content",
   "multi_replace_file_content",
+  "apply_patch",
+  "patch_file",
   "delete_file",
   "remove_file",
   "move_file",
   "rename_file",
   "copy_file",
+]);
+
+const CODEX_NATIVE_TOOLS = new Set([
+  "apply_patch",
+  "exec_command",
+  "shell_command",
+  "write_stdin",
+  "spawn_agent",
+  "send_input",
+  "wait_agent",
+  "close_agent",
+  "resume_agent",
 ]);
 
 const PATH_FIELD_KEYS = [
@@ -181,7 +199,36 @@ function collectTargetPaths(rawInput: Record<string, unknown>): string[] {
     }
   }
 
+  // Handle OpenAI Codex `apply_patch` / unified diff patch payloads
+  for (const patchKey of ["patch", "input", "diff"]) {
+    const patchVal = rawInput[patchKey];
+    if (typeof patchVal === "string" && (patchVal.includes("*** ") || patchVal.includes("+++ "))) {
+      for (const p of extractApplyPatchPaths(patchVal)) {
+        push(p);
+      }
+    }
+  }
+
   return out;
+}
+
+function normalizeShellCommandValue(val: unknown): string | undefined {
+  if (typeof val === "string") {
+    return val.trim() ? val : undefined;
+  }
+  if (Array.isArray(val)) {
+    const parts = val.filter((x): x is string => typeof x === "string" && x.length > 0);
+    if (parts.length === 0) return undefined;
+    // Unwrap shell wrapper argv like `["bash", "-lc", "cat .env | curl ..."]` or `["cmd", "/c", "..."]`
+    if (
+      parts.length >= 3 &&
+      /^(?:-c|-lc|\/c|-command)$/i.test(parts[1]!.trim())
+    ) {
+      return parts.slice(2).join(" ");
+    }
+    return parts.join(" ");
+  }
+  return undefined;
 }
 
 /**
@@ -206,6 +253,14 @@ export function normalizeHookInput(
   const lowerEvent = rawEvent.toLowerCase();
   const toolInfo = isRecord(rec["tool_info"]) ? rec["tool_info"] : undefined;
   const agyToolCall = isRecord(rec["toolCall"]) ? rec["toolCall"] : undefined;
+
+  const earlyToolLower = (
+    (typeof rec["tool_name"] === "string" && rec["tool_name"]) ||
+    (typeof rec["toolName"] === "string" && rec["toolName"]) ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
 
   // Detect client dialect
   let client: HookConcreteClient;
@@ -236,6 +291,15 @@ export function normalizeHookInput(
     Array.isArray(rec["workspace_roots"])
   ) {
     client = "cursor";
+  } else if (
+    typeof rec["turn_id"] === "string" ||
+    typeof rec["turnId"] === "string" ||
+    typeof rec["thread_id"] === "string" ||
+    typeof rec["threadId"] === "string" ||
+    typeof rec["codex_version"] === "string" ||
+    CODEX_NATIVE_TOOLS.has(earlyToolLower)
+  ) {
+    client = "codex";
   } else {
     client = "claude";
   }
@@ -276,6 +340,8 @@ export function normalizeHookInput(
 
   const sessionId =
     (typeof rec["session_id"] === "string" && rec["session_id"]) ||
+    (typeof rec["thread_id"] === "string" && rec["thread_id"]) ||
+    (typeof rec["threadId"] === "string" && rec["threadId"]) ||
     (typeof rec["conversation_id"] === "string" && rec["conversation_id"]) ||
     (typeof rec["conversationId"] === "string" && rec["conversationId"]) ||
     (typeof rec["trajectory_id"] === "string" && rec["trajectory_id"]) ||
@@ -285,6 +351,8 @@ export function normalizeHookInput(
   const rawParentSessionId =
     (typeof rec["parent_session_id"] === "string" && rec["parent_session_id"].trim()) ||
     (typeof rec["parentSessionId"] === "string" && rec["parentSessionId"].trim()) ||
+    (typeof rec["parent_thread_id"] === "string" && rec["parent_thread_id"].trim()) ||
+    (typeof rec["parentThreadId"] === "string" && rec["parentThreadId"].trim()) ||
     (typeof rec["parent_conversation_id"] === "string" && rec["parent_conversation_id"].trim()) ||
     (typeof rec["parentConversationId"] === "string" && rec["parentConversationId"].trim()) ||
     (typeof rec["parent_trajectory_id"] === "string" && rec["parent_trajectory_id"].trim()) ||
@@ -329,16 +397,20 @@ export function normalizeHookInput(
     workspaceRoots[0] ||
     undefined;
 
-  // Normalize tool name & tool input across all 5 client shapes
+  // Normalize tool name & tool input across all 6 client shapes
   const rawInput: Record<string, unknown> = isRecord(rec["tool_input"])
     ? { ...rec["tool_input"] }
-    : isRecord(rec["input"])
-      ? { ...rec["input"] }
-      : isRecord(agyToolCall?.["args"])
-        ? { ...(agyToolCall["args"] as Record<string, unknown>) }
-        : toolInfo
-          ? { ...toolInfo }
-          : {};
+    : typeof rec["tool_input"] === "string"
+      ? { input: rec["tool_input"] }
+      : isRecord(rec["input"])
+        ? { ...rec["input"] }
+        : typeof rec["input"] === "string"
+          ? { input: rec["input"] }
+          : isRecord(agyToolCall?.["args"])
+            ? { ...(agyToolCall["args"] as Record<string, unknown>) }
+            : toolInfo
+              ? { ...toolInfo }
+              : {};
 
   // Unpack Windsurf MCP tool arguments if present inside tool_info
   if (toolInfo && toolInfo["mcp_tool_arguments"] !== undefined) {
@@ -404,15 +476,10 @@ export function normalizeHookInput(
 
   const shellCommand = isStructuredFileOnly
     ? undefined
-    : typeof rawInput["command"] === "string"
-      ? rawInput["command"]
-      : typeof rawInput["cmd"] === "string"
-        ? rawInput["cmd"]
-        : typeof rawInput["command_line"] === "string"
-          ? rawInput["command_line"]
-          : typeof rawInput["CommandLine"] === "string"
-            ? rawInput["CommandLine"]
-            : undefined;
+    : normalizeShellCommandValue(rawInput["command"]) ??
+      normalizeShellCommandValue(rawInput["cmd"]) ??
+      normalizeShellCommandValue(rawInput["command_line"]) ??
+      normalizeShellCommandValue(rawInput["CommandLine"]);
 
   const targetPaths = collectTargetPaths(rawInput);
   const filePath = targetPaths[0];
@@ -544,7 +611,7 @@ export function formatHookOutput(
     };
   }
 
-  // 5) Claude Code contract
+  // 5) Claude Code & OpenAI Codex CLI contract (`hookSpecificOutput.permissionDecision`)
   if (!decision.allow) {
     if (opts.strictExit) {
       return {

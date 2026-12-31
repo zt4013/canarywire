@@ -68,7 +68,7 @@ export function parseJsonc(input: string): unknown {
 type TomlValue = string | number | boolean | TomlValue[] | { [k: string]: TomlValue };
 type TomlTable = { [k: string]: TomlValue };
 
-function splitDotted(path: string): string[] {
+export function splitTomlDotted(path: string): string[] {
   const parts: string[] = [];
   let cur = "";
   let q: string | null = null;
@@ -86,7 +86,7 @@ function splitDotted(path: string): string[] {
   return parts.filter((p) => p.length > 0);
 }
 
-function stripTomlComment(line: string): string {
+export function stripTomlComment(line: string): string {
   let q: string | null = null;
   for (let i = 0; i < line.length; i++) {
     const c = line[i]!;
@@ -97,6 +97,14 @@ function stripTomlComment(line: string): string {
     else if (c === "#") return line.slice(0, i);
   }
   return line;
+}
+
+export function formatTomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+export function formatTomlStringArray(values: readonly string[]): string {
+  return `[${values.map((v) => formatTomlString(v)).join(", ")}]`;
 }
 
 function parseTomlScalar(src: string): TomlValue {
@@ -153,7 +161,7 @@ function parseTomlValue(src: string): TomlValue {
     for (const part of splitTopLevel(s.slice(1, -1))) {
       const eq = part.indexOf("=");
       if (eq < 0) continue;
-      const key = splitDotted(part.slice(0, eq).trim()).join(".");
+      const key = splitTomlDotted(part.slice(0, eq).trim()).join(".");
       obj[key] = parseTomlValue(part.slice(eq + 1));
     }
     return obj;
@@ -161,7 +169,7 @@ function parseTomlValue(src: string): TomlValue {
   return parseTomlScalar(s);
 }
 
-function bracketBalance(s: string): number {
+export function tomlBracketBalance(s: string): number {
   let bal = 0;
   let q: string | null = null;
   for (let i = 0; i < s.length; i++) {
@@ -188,7 +196,7 @@ export function parseToml(input: string): TomlTable {
     const header = line.match(/^\[\[?\s*([^\]]+?)\s*\]\]?$/);
     if (header) {
       current = root;
-      for (const part of splitDotted(header[1]!)) {
+      for (const part of splitTomlDotted(header[1]!)) {
         const next = current[part];
         if (typeof next === "object" && next !== null && !Array.isArray(next)) current = next as TomlTable;
         else {
@@ -202,9 +210,9 @@ export function parseToml(input: string): TomlTable {
 
     const eq = line.indexOf("=");
     if (eq < 0) continue;
-    const keyPath = splitDotted(line.slice(0, eq).trim());
+    const keyPath = splitTomlDotted(line.slice(0, eq).trim());
     let value = line.slice(eq + 1).trim();
-    while (bracketBalance(value) > 0 && i + 1 < lines.length) {
+    while (tomlBracketBalance(value) > 0 && i + 1 < lines.length) {
       i++;
       value += " " + stripTomlComment(lines[i]!).trim();
     }

@@ -563,6 +563,9 @@ export function renderInitReport(report: InitReport, opts: Pick<RenderOptions, "
       lines.push(
         `  [${h.status.toUpperCase()}] ${paint(sanitizeForTerminal(h.path), ANSI.cyan)} ${paint(`(${h.client}: ${h.events.join(", ")})`, ANSI.dim)}`,
       );
+      if (h.note) {
+        lines.push(`    ${paint(g.arrow, ANSI.yellow)} ${sanitizeForTerminal(h.note)}`);
+      }
     }
   }
 

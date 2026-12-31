@@ -174,7 +174,7 @@ describe("5-Client Native Hook Protocol Normalization & Install Matrix (v2.2.0)"
     expect(preAllow.stdoutJson).toEqual({});
   });
 
-  it("installs, detects in doctor, and cleanly unwraps all 5 native hook clients via --hook-clients all", () => {
+  it("installs, detects in doctor, and cleanly unwraps all 6 native hook clients via --hook-clients all", () => {
     const workspace = makeTempDir();
     const fakeHome = makeTempDir();
 
@@ -200,12 +200,13 @@ describe("5-Client Native Hook Protocol Normalization & Install Matrix (v2.2.0)"
       hookOnly: true,
     });
 
-    expect(initReport.agentHooks).toHaveLength(5);
+    expect(initReport.agentHooks).toHaveLength(6);
     expect(existsSync(join(workspace, ".claude", "settings.json"))).toBe(true);
     expect(existsSync(join(workspace, ".cursor", "hooks.json"))).toBe(true);
     expect(existsSync(join(workspace, ".gemini", "settings.json"))).toBe(true);
     expect(existsSync(join(workspace, ".windsurf", "hooks.json"))).toBe(true);
     expect(existsSync(join(workspace, ".agents", "hooks.json"))).toBe(true);
+    expect(existsSync(join(workspace, ".codex", "hooks.json"))).toBe(true);
 
     // Idempotent second run reports unchanged
     const secondInit = runInit({
@@ -226,10 +227,11 @@ describe("5-Client Native Hook Protocol Normalization & Install Matrix (v2.2.0)"
     expect(hookCheck?.summary).toContain("Gemini CLI: INSTALLED");
     expect(hookCheck?.summary).toContain("Windsurf: INSTALLED");
     expect(hookCheck?.summary).toContain("Antigravity: INSTALLED");
+    expect(hookCheck?.summary).toContain("Codex: INSTALLED");
 
     // Unwrap cleanly removes CanaryWire hooks while preserving user's theme & custom-linter
     const unwrapReport = runUnwrap({ cwd: workspace, home: fakeHome });
-    expect(unwrapReport.agentHooks).toHaveLength(5);
+    expect(unwrapReport.agentHooks).toHaveLength(6);
 
     const geminiAfter = JSON.parse(readFileSync(join(workspace, ".gemini", "settings.json"), "utf8")) as Record<
       string,

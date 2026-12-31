@@ -67,7 +67,7 @@ USAGE
   canarywire trap [--demo | -- <cmd...>]  Run an MCP server/script inside the canary egress sandbox
   canarywire wrap [options] -- <cmd...>   Transparent stdio MCP runtime firewall & egress guard
   canarywire proxy [options] <url>        Local Streamable HTTP / SSE MCP reverse proxy firewall
-  canarywire hook [options]               Native AI agent hook guard (Claude / Cursor / Gemini / Windsurf / Antigravity)
+  canarywire hook [options]               Native AI agent hook guard (Claude / Cursor / Gemini / Windsurf / Antigravity / Codex)
   canarywire daemon [options]             Local control plane & live Web Dashboard (--mode prompt)
   canarywire service <install|uninstall|status>  Zero-sudo user-space autostart for canarywire daemon
   canarywire lock [path] [options]        Pin config/skill SHA-256 & live MCP tool schemas (RFC 8785)
@@ -166,7 +166,7 @@ PROXY OPTIONS
   --quiet                Suppress stderr alert banners (keep --audit-log if set)
 
 HOOK OPTIONS
-  --client <kind>        Hook dialect: auto | claude | cursor | gemini | windsurf | antigravity
+  --client <kind>        Hook dialect: auto | claude | cursor | gemini | windsurf | antigravity | codex
   --mode <mode>          Enforcement mode: block | sanitize | audit | prompt (default: block)
   --dlp <action>         Outbound tool-arg DLP: block | redact | audit | off (inherits --mode)
   --dlp-pattern <n=re>   Custom DLP regex rule (repeatable, format: name=regex)
@@ -248,7 +248,7 @@ INIT OPTIONS
   [path]                 Target project directory or MCP config file (default: current directory)
   --global               Include machine-wide AI client configs (~/.cursor, Claude Desktop, etc.)
   --hooks                Install native agent hooks (\`canarywire hook\`)
-  --hook-clients <list>  Target hook clients: claude,cursor,gemini,windsurf,antigravity or \`all\`
+  --hook-clients <list>  Target hook clients: claude,cursor,gemini,windsurf,antigravity,codex or \`all\`
   --proxy-remote         Register remote HTTP/SSE MCP servers on daemon \`/mcp/<slug>\`
   --isolate              Include \`--isolate\` OS-sandbox flag in wrapped stdio entries
   --all-guards           Shorthand for \`--hooks --proxy-remote --isolate\`
@@ -1242,7 +1242,7 @@ async function main(argv: string[]): Promise<number> {
     const clientRaw = (values.client ?? "auto").toLowerCase();
     if (!VALID_HOOK_CLIENTS.has(clientRaw)) {
       process.stderr.write(
-        "--client must be one of: auto, claude, cursor, gemini, windsurf, antigravity\n",
+        "--client must be one of: auto, claude, cursor, gemini, windsurf, antigravity, codex\n",
       );
       return 64;
     }

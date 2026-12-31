@@ -33,6 +33,11 @@ function appSupport(c: DiscoverContext): string {
   return c.env["XDG_CONFIG_HOME"] ?? join(c.home, ".config");
 }
 
+export function resolveCodexHome(c: Pick<DiscoverContext, "home" | "env">): string {
+  const override = c.env["CODEX_HOME"]?.trim();
+  return override ? resolve(override) : join(c.home, ".codex");
+}
+
 const CLIENTS: ClientDef[] = [
   {
     name: "Claude Desktop",
@@ -101,11 +106,16 @@ const CLIENTS: ClientDef[] = [
   },
   {
     name: "Codex",
-    configs: (c) => [join(c.home, ".codex", "config.toml")],
-    rules: (c) => [join(c.home, ".codex", "AGENTS.md"), join(c.cwd, "AGENTS.md")],
+    configs: (c) => [join(resolveCodexHome(c), "config.toml"), join(c.cwd, ".codex", "config.toml")],
+    rules: (c) => [
+      join(resolveCodexHome(c), "AGENTS.md"),
+      join(c.cwd, ".codex", "AGENTS.md"),
+      join(c.cwd, "AGENTS.md"),
+    ],
     dirs: (c) => [
-      { path: join(c.home, ".codex", "skills"), kind: "skill" },
-      { path: join(c.home, ".codex", "prompts"), kind: "rules" },
+      { path: join(resolveCodexHome(c), "skills"), kind: "skill" },
+      { path: join(resolveCodexHome(c), "prompts"), kind: "rules" },
+      { path: join(c.cwd, ".codex", "skills"), kind: "skill" },
     ],
   },
   {
@@ -212,7 +222,9 @@ export function readTextFile(path: string, maxBytes = MAX_FILE_BYTES): string | 
   }
 }
 
-const looksLikeMcpConfig = (file: string): boolean => /mcp/i.test(basename(file)) && /\.(?:json|jsonc)$/i.test(file);
+const looksLikeMcpConfig = (file: string): boolean =>
+  (/mcp/i.test(basename(file)) && /\.(?:json|jsonc)$/i.test(file)) ||
+  /[\\/]\.codex[\\/]config\.toml$/i.test(file);
 
 interface GitignoreRule {
   baseDir: string;

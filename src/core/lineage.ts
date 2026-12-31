@@ -164,6 +164,7 @@ const WRITE_FILE_TOOLS = new Set([
   "replace",
   "replace_file_content",
   "multi_replace_file_content",
+  "apply_patch",
   "patch_file",
   "append_file",
   "delete_file",
@@ -191,9 +192,13 @@ const SHELL_EXEC_TOOLS = new Set([
   "cmd",
   "shell",
   "exec",
+  "exec_command",
   "execute_command",
   "run_command",
   "run_shell_command",
+  "shell_command",
+  "write_stdin",
+  "container.exec",
   "run_terminal_cmd",
 ]);
 
@@ -416,6 +421,9 @@ export function detectSubagentDelegation(opts: {
       (typeof input["recipient"] === "string" && input["recipient"].trim()) ||
       (typeof input["child_session_id"] === "string" && input["child_session_id"].trim()) ||
       (typeof input["subagent_id"] === "string" && input["subagent_id"].trim()) ||
+      (typeof input["agent_id"] === "string" && input["agent_id"].trim()) ||
+      (typeof input["agentId"] === "string" && input["agentId"].trim()) ||
+      ((lower === "send_input" || lower === "send_message") && typeof input["id"] === "string" && input["id"].trim()) ||
       undefined;
     const rawN =
       typeof input["n"] === "number" && Number.isInteger(input["n"])
@@ -447,8 +455,14 @@ export function detectSubagentDelegation(opts: {
     }
   }
 
-  // Messaging an existing subagent conversation (`send_message` with `Recipient` + `Message`)
-  if (lower === "send_message" && (typeof input["Recipient"] === "string" || typeof input["recipient"] === "string")) {
+  // Messaging an existing subagent conversation (`send_message` in Antigravity or `send_input` in OpenAI Codex)
+  if (
+    (lower === "send_message" && (typeof input["Recipient"] === "string" || typeof input["recipient"] === "string")) ||
+    (lower === "send_input" &&
+      (typeof input["id"] === "string" ||
+        typeof input["agent_id"] === "string" ||
+        typeof input["agentId"] === "string"))
+  ) {
     return {
       isDelegation: true,
       toolName: opts.toolName,
@@ -463,9 +477,17 @@ function extractShellCommandFromToolInput(baseTool: string, toolInput: unknown):
   if (!SHELL_EXEC_TOOLS.has(baseTool)) return undefined;
   if (typeof toolInput !== "object" || toolInput === null || Array.isArray(toolInput)) return undefined;
   const rec = toolInput as Record<string, unknown>;
-  for (const key of ["command", "cmd", "command_line", "CommandLine", "script"]) {
-    if (typeof rec[key] === "string" && rec[key]!.trim().length > 0) {
-      return rec[key] as string;
+  for (const key of ["command", "cmd", "command_line", "CommandLine", "script", "chars"]) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val;
+    }
+    if (Array.isArray(val)) {
+      const parts = val.filter((x): x is string => typeof x === "string" && x.length > 0);
+      if (parts.length >= 3 && /^(?:-c|-lc|\/c|-command)$/i.test(parts[1]!.trim())) {
+        return parts.slice(2).join(" ");
+      }
+      if (parts.length > 0) return parts.join(" ");
     }
   }
   return undefined;
