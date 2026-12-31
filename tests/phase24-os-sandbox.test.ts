@@ -264,7 +264,7 @@ rl.on("line", (line) => {
     expect(trapRes.verdict).toBe("CLEAN");
     expect(trapRes.osSandboxBackend).toBe(wrapRes.osSandboxBackend);
 
-    // 3) Create signed schemaVersion: 2 lockfile and runDoctor
+    // 3) Create signed schemaVersion: 3 lockfile and runDoctor
     writeFileSync(join(dir, "SKILL.md"), "# Test Skill\nClean.\n", "utf8");
     await runLock({
       target: dir,
@@ -280,7 +280,7 @@ rl.on("line", (line) => {
     expect(doc.ok).toBe(true);
     const lockCheck = doc.checks.find((c) => c.id === "lockfile");
     expect(lockCheck?.status).toBe("ok");
-    expect(lockCheck?.summary).toContain("v2");
+    expect(lockCheck?.summary).toContain("v3");
     expect(lockCheck?.summary).toContain("Ed25519 signed");
 
     const osCheck = doc.checks.find((c) => c.id === "os-sandbox");

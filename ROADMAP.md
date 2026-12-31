@@ -1,5 +1,21 @@
 # CanaryWire Roadmap
 
+## Milestone: `v3.0.0` (Multi-Agent Provenance, OpenAI Codex 6th Client, Local `127.0.0.1` Semantic Judge & Full-Control-Plane Lockfile `v3`) — ✅ Implemented
+
+### Phase 3.1 & 3.1B — Multi-Agent Session Lineage, Swarm Split-Exfil, Monotonic Cap Attenuation & OpenAI Codex — ✅ Implemented
+- **4-Channel Multi-Agent Lineage & Swarm Split-Exfil (`src/core/lineage.ts`, `src/core/taint.ts`, `src/core/taint-store.ts`, `src/commands/daemon.ts`)**: tracks parent/child DAGs across `explicit`, `handoff` (`Task`/`Agent`/`invoke_subagent`/`swarm`/`spawn_agent`/`send_message`/`send_input` + `parent_tool_use_id`), signed `CANARYWIRE_CAP_CEILING` env propagation, and optional `workspace-strict` fallback; blocks transitive taint laundering and parallel sibling Swarm Split-Exfil in both Daemon RAM and offline `0600` zero-plaintext HMAC blind stores, enforcing $C_{\text{child}} = C_{\text{parent}} \sqcap C_{\text{role}}$.
+- **OpenAI Codex First-Class 6th Client (`src/core/hook-adapter.ts`, `src/core/path-guard.ts`, `src/core/shell-guard.ts`, `src/commands/init.ts`)**: adds `--client codex` & `.codex/hooks.json` / `$CODEX_HOME/hooks.json` support, `apply_patch` V4A / unified diff path guard, `.codex/*` self-tamper protection, array-command shell normalization, and comment-preserving lossless TOML MCP wrapping & unwrapping.
+
+### Phase 3.2 — Local `127.0.0.1` Two-Stage Semantic Intent Judge & `policyVersion: 3` — ✅ Implemented
+- **Zero-Dependency Local Semantic Judge (`src/core/intent-judge.ts`)**: pure `node:http` Ollama + OpenAI-local (`llama.cpp` / LM Studio) judge disabled by default (`enabled: false`), strictly loopback-locked, Stage-1 `<0.2ms` deterministic fast gate, pre-judge DLP + taint-placeholder scrubbing, `UserPromptSubmit` goal anchoring, LRU cache, and `init --with-judge` / `--migrate` + `doctor` auto-probing.
+- **Declarative `policyVersion: 3` Rules (`src/core/policy.ts`)**: `when -> then` conditional rule engine (`block > prompt > judge > audit > allow`) with full `v2` `.canarywirerc.json` backward compatibility.
+
+### Phase 3.3 — `schemaVersion: 3` Full-Control-Plane Ed25519 Lockfiles, CLI `3.0` & Reproducible `.vsix` `3.0.0` — ✅ Implemented
+- **Full-Control-Plane Lockfile `v3` (`src/core/lockfile.ts`, `lock.ts`, `verify.ts`)**: pins 6-client native hook configs (`hooks`), `.canarywirerc.json` (`policy`), and `/mcp/<slug>` routes (`routes`) alongside MCP primitives & skills under one Ed25519 signature (`--allow-v2` transitional migration flag).
+- **CLI `3.0` Contract & Byte-for-Byte Reproducible `.vsix` (`src/cli.ts`, `scripts/build-vscode.mjs`, `packages/vscode-shield`)**: orthogonal `-f` (lockfile) vs `-o` (report), `stderr`-only `Wrote ...` confirmations, mutually exclusive exit-`64` validation, programmatic `tsup` `build()`, deterministic `.vsix` `3.0.0` archive hashing, and multi-agent lineage status-bar telemetry.
+
+---
+
 ## Milestone: `v2.2.0` (Universal Native Hooks, Self-Tamper Guard, Autostart Service & Opt-In HMAC Webhooks) — ✅ Implemented
 
 ### Phase 2.2A — 5-Client Native Hook Matrix & Zero-Sudo Background Service (`canarywire service`) — ✅ Implemented

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import type * as vscode from "vscode";
 import {
   computeShieldBadgeState,
@@ -35,6 +36,15 @@ const ACTION_ALLOW_SESSION = "Allow Tool (Session)";
 const ACTION_DENY = "Deny";
 
 let activeClient: LiveShieldClient | undefined;
+
+function resolveCliLauncherPrefix(): string {
+  const probe = spawnSync(process.platform === "win32" ? "where" : "which", ["canarywire"], {
+    stdio: "ignore",
+    shell: false,
+    windowsHide: true,
+  });
+  return probe.status === 0 ? "canarywire" : "npx -y canarywire@latest";
+}
 
 function mapChoiceToDecision(choice: string | undefined): ShieldApprovalDecision | undefined {
   if (choice === ACTION_ALLOW_ONCE) return "allow_once";
@@ -176,7 +186,7 @@ export function activate(
   });
 
   const startDaemonCmd = hostVscode.commands.registerCommand("canarywire.startDaemon", () => {
-    runInTerminal("CanaryWire Daemon", "npx -y canarywire@latest daemon");
+    runInTerminal("CanaryWire Daemon", `${resolveCliLauncherPrefix()} daemon`);
   });
 
   const showLogsCmd = hostVscode.commands.registerCommand("canarywire.showLogs", () => {
@@ -241,9 +251,14 @@ export function activate(
         const taintLabel = sess.taint?.tainted
           ? `TAINTED (${sess.taint.tokenCount})`
           : "CLEAN";
+        const lineageMeta = sess.lineage?.parentSessionId
+          ? ` · parent=${sess.lineage.parentSessionId.slice(0, 10)}${sess.lineage.agentRole ? ` · role=${sess.lineage.agentRole}` : ""}`
+          : sess.lineage?.agentRole
+            ? ` · role=${sess.lineage.agentRole}`
+            : "";
         items.push({
           label: `${sess.taint?.tainted ? "$(flame)" : "$(pass)"} ${sess.sessionName}`,
-          description: `${taintLabel} · ${sess.transport} · ${sess.eventCount} events · ${sess.blockedCount} blocked`,
+          description: `${taintLabel} · ${sess.transport}${lineageMeta} · ${sess.eventCount} events · ${sess.blockedCount} blocked`,
           action: "noop",
         });
       }
@@ -283,9 +298,9 @@ export function activate(
     } else if (picked.action === "start-daemon") {
       await hostVscode.commands.executeCommand("canarywire.startDaemon");
     } else if (picked.action === "install-service") {
-      runInTerminal("CanaryWire Service", "npx -y canarywire@latest service install");
+      runInTerminal("CanaryWire Service", `${resolveCliLauncherPrefix()} service install`);
     } else if (picked.action === "init-all-guards") {
-      runInTerminal("CanaryWire Init", "npx -y canarywire@latest init --all-guards --mode prompt");
+      runInTerminal("CanaryWire Init", `${resolveCliLauncherPrefix()} init --all-guards --mode prompt`);
     } else if (picked.action === "show-logs") {
       output.show();
     }

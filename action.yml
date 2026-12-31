@@ -47,6 +47,10 @@ inputs:
     description: "Fail `canarywire verify` if canarywire.lock.json is unsigned (true/false)"
     required: false
     default: "false"
+  allow-v2:
+    description: "Allow legacy schemaVersion: 2 lockfiles during v3.0.0 migration (true/false)"
+    required: false
+    default: "false"
   version:
     description: "CanaryWire npm version to execute (default: latest)"
     required: false
@@ -81,6 +85,7 @@ runs:
         CW_VERIFY_LOCK: ${{ inputs.verify-lock }}
         CW_PUBLIC_KEY: ${{ inputs.public-key }}
         CW_REQUIRE_SIG: ${{ inputs.require-signature }}
+        CW_ALLOW_V2: ${{ inputs.allow-v2 }}
         CW_VERSION: ${{ inputs.version }}
       run: |
         set +e
@@ -114,6 +119,9 @@ runs:
           fi
           if [ "${CW_REQUIRE_SIG}" = "true" ]; then
             VERIFY_ARGS+=("--require-signature")
+          fi
+          if [ "${CW_ALLOW_V2}" = "true" ]; then
+            VERIFY_ARGS+=("--allow-v2")
           fi
           echo "Running: npx --yes ${PKG} ${VERIFY_ARGS[*]}"
           npx --yes "${PKG}" "${VERIFY_ARGS[@]}"

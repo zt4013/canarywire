@@ -159,7 +159,7 @@ describe("CLI end-to-end --html & --sarif for trap and verify", () => {
     const sarifPath = join(dir, "verify.sarif");
 
     writeFileSync(skillPath, "# Clean Skill\n", "utf8");
-    const lockRes = spawnSync(process.execPath, [cliPath, "lock", dir, "-o", lockPath], {
+    const lockRes = spawnSync(process.execPath, [cliPath, "lock", dir, "-f", lockPath], {
       cwd: dir,
       encoding: "utf8",
     });

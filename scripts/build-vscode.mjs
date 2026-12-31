@@ -10,11 +10,11 @@
  * Compatible out of the box with VS Code, Cursor, Windsurf, and Antigravity IDE
  * without pulling `@vscode/vsce` or extra npm dependencies into the repository.
  */
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
+import { build } from "tsup";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const extDir = join(root, "packages", "vscode-shield");
@@ -24,30 +24,28 @@ const pkg = JSON.parse(readFileSync(join(extDir, "package.json"), "utf8"));
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
-// 1. Bundle `src/extension.ts` into a single minified CJS file (`out/extension.js`)
-const tsupCli = join(root, "node_modules", "tsup", "dist", "cli-default.js");
-execFileSync(
-  process.execPath,
-  [
-    tsupCli,
-    join(extDir, "src", "extension.ts"),
-    "--no-config",
-    "--format",
-    "cjs",
-    "--platform",
-    "node",
-    "--target",
-    "node18",
-    "--external",
-    "vscode",
-    "--minify",
-    "--no-splitting",
-    "--no-dts",
-    "--out-dir",
-    outDir,
-  ],
-  { cwd: extDir, stdio: "inherit" },
-);
+// Remove stale versioned .vsix artifacts so only the current version remains
+for (const entry of readdirSync(extDir)) {
+  if (entry.startsWith(`${pkg.name}-`) && entry.endsWith(".vsix") && entry !== `${pkg.name}-${pkg.version}.vsix`) {
+    rmSync(join(extDir, entry), { force: true });
+  }
+}
+
+// 1. Bundle `src/extension.ts` into a single minified CJS file (`out/extension.js`) via official tsup build() API
+await build({
+  entry: { extension: join(extDir, "src", "extension.ts") },
+  config: false,
+  format: ["cjs"],
+  platform: "node",
+  target: "node18",
+  external: ["vscode"],
+  minify: true,
+  splitting: false,
+  dts: false,
+  outDir,
+  silent: false,
+  tsconfig: join(root, "tsconfig.json"),
+});
 
 const cjsOutput = join(outDir, "extension.cjs");
 const jsOutput = join(outDir, "extension.js");
@@ -155,7 +153,16 @@ function crc32(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function dosDateTime(date = new Date()) {
+// Deterministic archive timestamp (SOURCE_DATE_EPOCH or fixed reproducible UTC epoch)
+const FIXED_ARCHIVE_EPOCH_MS = (() => {
+  const raw = process.env["SOURCE_DATE_EPOCH"];
+  if (raw && /^\d+$/.test(raw.trim())) {
+    return Number(raw.trim()) * 1000;
+  }
+  return Date.UTC(2026, 0, 1, 0, 0, 0);
+})();
+
+function dosDateTime(date = new Date(FIXED_ARCHIVE_EPOCH_MS)) {
   const year = Math.max(1980, date.getUTCFullYear());
   const dosDate = ((year - 1980) << 9) | ((date.getUTCMonth() + 1) << 5) | date.getUTCDate();
   const dosTime = (date.getUTCHours() << 11) | (date.getUTCMinutes() << 5) | (date.getUTCSeconds() >> 1);

@@ -87,8 +87,8 @@ export function loadLockedToolsForWrap(
     throw new Error(`could not parse lockfile ${absPath}: ${(e as Error).message}`);
   }
   const schemaVer = typeof parsed === "object" && parsed !== null ? (parsed as { schemaVersion?: unknown }).schemaVersion : undefined;
-  if (schemaVer !== 1 && schemaVer !== 2) {
-    throw new Error(`invalid lockfile schema in ${absPath} (expected schemaVersion: 1 or 2)`);
+  if (schemaVer !== 2 && schemaVer !== 3) {
+    throw new Error(`invalid lockfile schema in ${absPath} (expected schemaVersion: 3 or 2; run \`canarywire lock --live --sign\` to upgrade)`);
   }
   const lf = parsed as CanaryWireLockfile;
   const entries = Object.values(lf.servers ?? {});

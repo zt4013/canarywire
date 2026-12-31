@@ -84,7 +84,7 @@ SCAN OPTIONS
   --json                 Machine-readable JSON report
   --sarif                SARIF 2.1.0 JSON for GitHub Code Scanning (stdout, or pass -o <file>)
   --html                 Standalone dark-theme HTML report (stdout, or pass -o <file>)
-  -o, --out <file>       Write --html, --sarif, or --json scan report to a file
+  -o, --out <file>       Write scan report (--html, --sarif, --json, or text) to a file (status line on stderr)
   --all                  Show every finding (default: top 15)
   --fail-on <sev>        Exit with code 2 if a finding of this severity or worse exists
                          (critical | high | medium | low)
@@ -111,7 +111,7 @@ TRAP OPTIONS
   --json                 Machine-readable JSON report
   --sarif                SARIF 2.1.0 JSON for GitHub Code Scanning (stdout, or pass -o <file>)
   --html                 Standalone dark-theme HTML forensic report (stdout, or pass -o <file>)
-  -o, --out <file>       Write --html, --sarif, or --json trap report to a file
+  -o, --out <file>       Write trap report (--html, --sarif, --json, or text) to a file (status line on stderr)
   --fail-on <sev>        Exit with code 2 if any timeline item meets/exceeds severity
 
 WRAP OPTIONS
@@ -216,15 +216,16 @@ SERVICE OPTIONS
   --dry-run              Preview autostart definition changes without writing or spawning
   --no-redact            Show unredacted paths in status output
   --json                 Machine-readable JSON status/install report
-  -o, --out <file>       With --json, write JSON report to a file
+  -o, --out <file>       Write service report (--json or text) to a file (status line on stderr)
 
 LOCK OPTIONS
   [path]                 Lock a specific skill or project directory
   --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to lock tools/prompts/resources
-  --sign                 Sign canarywire.lock.json with local Ed25519 private key
+  --sign                 Sign canarywire.lock.json with local Ed25519 private key (schemaVersion: 3)
   --key <file>           Ed25519 private key PEM path for \`lock --sign\` (default: ~/.canarywire/signing-key.pem)
+  --routes-file <file>   Custom remote MCP routes JSON to include in schemaVersion: 3 lockfile
   -f, --lockfile <file>  Output lockfile path (default: ./canarywire.lock.json)
-  -o, --out <file>       Output lockfile path (or report file when --json is passed)
+  -o, --out <file>       Write lock execution report (--json or text) to a file (status line on stderr)
   --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
   --settle <ms>          Live probe settle window in ms (default: 120)
   --allow-domain <host>  Allowlisted outbound domain stored in lockfile
@@ -237,8 +238,10 @@ VERIFY OPTIONS
   --live / --no-live     Probe stdio & remote HTTP/SSE MCP servers to verify tools/prompts/resources
   --public-key <file>    Trusted Ed25519 public key PEM path (enforces signature check)
   --require-signature    Fail with exit code 2 if lockfile is unsigned
+  --allow-v2             Allow legacy schemaVersion: 2 lockfiles during v3.0.0 migration
+  --routes-file <file>   Custom remote MCP routes JSON verified against lockfile
   -f, --lockfile <file>  Lockfile path to verify against (default: ./canarywire.lock.json)
-  -o, --out <file>       Write verification report (--sarif, --html, --json, or text) to a file
+  -o, --out <file>       Write verification report (--sarif, --html, --json, or text) to a file (status line on stderr)
   --timeout <ms>         Live probe handshake timeout in ms (default: 3500)
   --settle <ms>          Live probe settle window in ms (default: 120)
   --json                 Machine-readable JSON report (stdout, or pass -o <file>)
@@ -267,7 +270,7 @@ INIT OPTIONS
   --fail-on <sev>        Severity threshold written to pre-commit hook & .canarywirerc.json (default: high)
   --no-redact            Show full paths instead of ~
   --json                 Machine-readable JSON output
-  -o, --out <file>       With --json, write JSON report to a file
+  -o, --out <file>       Write init report (--json or text) to a file (status line on stderr)
 
 UNWRAP OPTIONS
   [path]                 Target project directory or MCP config file (default: current directory)
@@ -277,13 +280,13 @@ UNWRAP OPTIONS
   --dry-run              Preview planned unwrap changes without writing to disk
   --no-redact            Show full paths instead of ~
   --json                 Machine-readable JSON output
-  -o, --out <file>       With --json, write JSON report to a file
+  -o, --out <file>       Write unwrap report (--json or text) to a file (status line on stderr)
 
 DOCTOR OPTIONS
   --routes-file <file>   Custom daemon routes registry JSON (default: ~/.canarywire/routes.json)
   --no-redact            Show full paths instead of ~
   --json                 Machine-readable JSON health report
-  -o, --out <file>       With --json, write JSON report to a file
+  -o, --out <file>       Write doctor report (--json or text) to a file (status line on stderr)
 
 COMMON OPTIONS
   --ascii                Plain ASCII box drawing
@@ -459,6 +462,7 @@ const COMMAND_ALLOWED_FLAGS: Record<CliCommand, ReadonlySet<string>> = {
     "no-live",
     "sign",
     "key",
+    "routes-file",
     "out",
     "lockfile",
     "timeout",
@@ -473,6 +477,8 @@ const COMMAND_ALLOWED_FLAGS: Record<CliCommand, ReadonlySet<string>> = {
     "no-live",
     "public-key",
     "require-signature",
+    "allow-v2",
+    "routes-file",
     "lockfile",
     "out",
     "timeout",
@@ -733,7 +739,7 @@ function writeOrPrint(content: string, outFile: string | undefined, label: strin
     const outPath = resolve(outFile);
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, payload, "utf8");
-    process.stdout.write(`Wrote ${label}: ${outPath}\n`);
+    process.stderr.write(`Wrote ${label}: ${outPath}\n`);
   } else {
     process.stdout.write(payload);
   }
@@ -837,6 +843,7 @@ async function main(argv: string[]): Promise<number> {
         key: { type: "string" },
         "public-key": { type: "string" },
         "require-signature": { type: "boolean" },
+        "allow-v2": { type: "boolean" },
         global: { type: "boolean" },
         hooks: { type: "boolean" },
         "proxy-remote": { type: "boolean" },
@@ -932,6 +939,10 @@ async function main(argv: string[]): Promise<number> {
     .filter(Boolean);
 
   if (command === "init") {
+    if (values["hook-only"] && values["wrap-only"]) {
+      process.stderr.write("canarywire init: --hook-only and --wrap-only are mutually exclusive\n");
+      return 64;
+    }
     const wrapModeRaw = values.mode ?? "block";
     if (!WRAP_MODES.has(wrapModeRaw)) {
       process.stderr.write("--mode must be one of: block, sanitize, audit, prompt\n");
@@ -973,7 +984,7 @@ async function main(argv: string[]): Promise<number> {
       if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON init report");
       } else {
-        process.stdout.write(renderInitReport(report, { color, ascii }) + "\n");
+        writeOrPrint(renderInitReport(report, { color, ascii }), values.out, "init report");
       }
       return 0;
     } catch (e) {
@@ -996,7 +1007,7 @@ async function main(argv: string[]): Promise<number> {
       if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON unwrap report");
       } else {
-        process.stdout.write(renderUnwrapReport(report, { color, ascii }) + "\n");
+        writeOrPrint(renderUnwrapReport(report, { color, ascii }), values.out, "unwrap report");
       }
       return 0;
     } catch (e) {
@@ -1034,7 +1045,7 @@ async function main(argv: string[]): Promise<number> {
       if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON doctor report");
       } else {
-        process.stdout.write(renderDoctorReport(report, { color, ascii }) + "\n");
+        writeOrPrint(renderDoctorReport(report, { color, ascii }), values.out, "doctor report");
       }
       return report.ok ? 0 : 2;
     } catch (e) {
@@ -1437,7 +1448,7 @@ async function main(argv: string[]): Promise<number> {
       if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON service report");
       } else {
-        process.stdout.write(renderServiceReport(report, { color, ascii }) + "\n");
+        writeOrPrint(renderServiceReport(report, { color, ascii }), values.out, "service report");
       }
       return 0;
     } catch (e) {
@@ -1448,6 +1459,15 @@ async function main(argv: string[]): Promise<number> {
 
   if (command === "trap") {
     const cmdTokens = passthrough.length > 0 ? passthrough : positionals.slice(1);
+    const trapFormats = [values.json, values.sarif, values.html].filter(Boolean).length;
+    if (trapFormats > 1) {
+      process.stderr.write("canarywire trap: --json, --sarif, and --html are mutually exclusive\n");
+      return 64;
+    }
+    if (values.demo && cmdTokens.length > 0) {
+      process.stderr.write("canarywire trap: --demo cannot be combined with an explicit target command\n");
+      return 64;
+    }
     let targetCmd: string;
     let targetArgs: string[];
     let mode: "command" | "demo" = "command";
@@ -1496,10 +1516,11 @@ async function main(argv: string[]): Promise<number> {
       } else if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON trap report");
       } else {
-        if (mode === "demo") {
-          process.stdout.write("DEMO MODE: running synthetic QA fixture inside an isolated canary sandbox.\n\n");
-        }
-        process.stdout.write(renderTrapReport(report, { color, ascii }) + "\n");
+        const prefix =
+          mode === "demo"
+            ? "DEMO MODE: running synthetic QA fixture inside an isolated canary sandbox.\n\n"
+            : "";
+        writeOrPrint(prefix + renderTrapReport(report, { color, ascii }), values.out, "trap report");
       }
 
       if (failOn) {
@@ -1514,6 +1535,10 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (command === "lock") {
+    if (values.live && values["no-live"]) {
+      process.stderr.write("canarywire lock: --live and --no-live are mutually exclusive\n");
+      return 64;
+    }
     const target = positionals[1];
     const timeoutMs = values.timeout ? Number(values.timeout) : 3500;
     const settleMs = values.settle ? Number(values.settle) : 120;
@@ -1523,10 +1548,10 @@ async function main(argv: string[]): Promise<number> {
     }
     const live = values["no-live"] ? false : Boolean(values.live);
     try {
-      const lockOutputPath = values.json ? values.lockfile : (values.lockfile ?? values.out);
       const result = await runLock({
         target,
-        outputPath: lockOutputPath,
+        outputPath: values.lockfile,
+        routesPath: values["routes-file"],
         live,
         sign: Boolean(values.sign),
         signingKeyPath: values.key,
@@ -1539,7 +1564,7 @@ async function main(argv: string[]): Promise<number> {
       if (values.json) {
         writeOrPrint(renderJson(result), values.out, "JSON lock report");
       } else {
-        process.stdout.write(renderLockReport(result, { color, ascii }) + "\n");
+        writeOrPrint(renderLockReport(result, { color, ascii }), values.out, "lock report");
       }
 
       if (failOn) {
@@ -1554,6 +1579,15 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (command === "verify") {
+    if (values.live && values["no-live"]) {
+      process.stderr.write("canarywire verify: --live and --no-live are mutually exclusive\n");
+      return 64;
+    }
+    const verifyFormats = [values.json, values.sarif, values.html].filter(Boolean).length;
+    if (verifyFormats > 1) {
+      process.stderr.write("canarywire verify: --json, --sarif, and --html are mutually exclusive\n");
+      return 64;
+    }
     const target = positionals[1];
     const timeoutMs = values.timeout ? Number(values.timeout) : 3500;
     const settleMs = values.settle ? Number(values.settle) : 120;
@@ -1568,6 +1602,8 @@ async function main(argv: string[]): Promise<number> {
         lockfilePath: values.lockfile,
         publicKeyPath: values["public-key"],
         requireSignature: Boolean(values["require-signature"]),
+        allowV2: Boolean(values["allow-v2"]),
+        routesPath: values["routes-file"],
         live,
         timeoutMs,
         settleMs,
@@ -1594,6 +1630,19 @@ async function main(argv: string[]): Promise<number> {
 
   // --- scan ---
   const target = positionals[1];
+  const scanFormats = [values.json, values.sarif, values.html].filter(Boolean).length;
+  if (scanFormats > 1) {
+    process.stderr.write("canarywire scan: --json, --sarif, and --html are mutually exclusive\n");
+    return 64;
+  }
+  if (values["wall-of-shame"] && values.demo) {
+    process.stderr.write("canarywire scan: --wall-of-shame and --demo are mutually exclusive\n");
+    return 64;
+  }
+  if (values["wall-of-shame"] && values.sarif) {
+    process.stderr.write("canarywire scan: --wall-of-shame does not support --sarif (use --json, --html, or text)\n");
+    return 64;
+  }
 
   if (values["wall-of-shame"]) {
     const limitNum = values.limit !== undefined ? Number(values.limit) : 200;
@@ -1619,8 +1668,10 @@ async function main(argv: string[]): Promise<number> {
       } else if (values.json) {
         writeOrPrint(renderJson(report), values.out, "JSON wall-of-shame report");
       } else {
-        process.stdout.write(
-          renderWallOfShameReport(report, { color, ascii, limit: values.all ? 0 : 15 }) + "\n",
+        writeOrPrint(
+          renderWallOfShameReport(report, { color, ascii, limit: values.all ? 0 : 15 }),
+          values.out,
+          "wall-of-shame report",
         );
       }
 
@@ -1692,10 +1743,10 @@ async function main(argv: string[]): Promise<number> {
       const json = renderJson(report);
       writeOrPrint(json, values.out, "JSON report");
     } else {
-      if (demoHome) {
-        process.stdout.write("DEMO MODE: scanning a synthetic poisoned environment. Nothing on your machine was read.\n\n");
-      }
-      process.stdout.write(renderReport(report, { color, ascii, limit: values.all ? 0 : 15 }) + "\n");
+      const prefix = demoHome
+        ? "DEMO MODE: scanning a synthetic poisoned environment. Nothing on your machine was read.\n\n"
+        : "";
+      writeOrPrint(prefix + renderReport(report, { color, ascii, limit: values.all ? 0 : 15 }), values.out, "scan report");
     }
 
     const effectiveFailOn = (failOn as Severity | undefined) ?? configFailOn;

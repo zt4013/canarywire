@@ -8,13 +8,16 @@ import {
 } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { resolveCodexHome } from "../adapters/discover";
+import { parseJsonc } from "../adapters/parsers";
 import type {
   DiscoveredMcpPrompt,
   DiscoveredMcpResource,
   DiscoveredMcpTool,
 } from "../sandbox/mcp-probe";
-import { canonicalHash, canonicalizeJson } from "./canonical";
+import { canonicalHash, canonicalizeJson, sha256Hex } from "./canonical";
+import { defaultRoutesPath, loadRoutesFile } from "./routes";
 import { scanSecretValue } from "./secrets";
 import type { ServerEntry, TextFileKind } from "./types";
 
@@ -78,8 +81,42 @@ export interface LockedFileEntry {
   lines: number;
 }
 
+export type LockedHookClient =
+  | "Claude Code"
+  | "Cursor"
+  | "Gemini CLI"
+  | "Windsurf"
+  | "Antigravity"
+  | "Codex";
+
+export interface LockedHookConfigEntry {
+  key: string;
+  client: LockedHookClient;
+  events: string[];
+  hasCanaryWireGuard: boolean;
+  /** RFC 8785 canonical SHA-256 of the hook definitions (or raw SHA-256 if unparseable). */
+  digest: string;
+}
+
+export interface LockedPolicySnapshot {
+  path: string;
+  policyVersion?: 2 | 3;
+  /** RFC 8785 canonical SHA-256 of `.canarywirerc.json` (comment/formatting invariant). */
+  digest: string;
+}
+
+export interface LockedRouteEntry {
+  slug: string;
+  upstreamUrl: string;
+  mode: string;
+  dlp?: string;
+  client?: string;
+  /** Canonical SHA-256 of route security config + header keys/digest (zero raw header values). */
+  digest: string;
+}
+
 export interface CanaryWireLockfile {
-  schemaVersion: 1 | 2;
+  schemaVersion: 2 | 3;
   tool: "canarywire";
   version: string;
   generatedAt: string;
@@ -87,6 +124,12 @@ export interface CanaryWireLockfile {
   live: boolean;
   servers: Record<string, LockedServerEntry>;
   files: Record<string, LockedFileEntry>;
+  /** v3: Locked 6-client native agent hook configs (Claude/Cursor/Gemini/Windsurf/Antigravity/Codex). */
+  hooks?: Record<string, LockedHookConfigEntry>;
+  /** v3: Locked `.canarywirerc.json` policy snapshot. */
+  policy?: LockedPolicySnapshot;
+  /** v3: Locked remote MCP `/mcp/<slug>` proxy routes. */
+  routes?: Record<string, LockedRouteEntry>;
   signature?: LockfileSignature;
 }
 
@@ -469,4 +512,232 @@ export function verifyLockfileSignature(
       reason: `Signature verification error: ${(e as Error).message}`,
     };
   }
+}
+
+// --- schemaVersion: 3 Full-Control-Plane Collectors (6-Client Hooks, Policy, Routes) ---
+
+const CANARYWIRE_HOOK_CMD_RE = /(?:^|\s|["'\\/])canarywire(?:\.exe)?(?:@[^\s"']+)?["']?\s+hook\b/i;
+
+function isRecordObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function normalizePosixPath(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+function extractHookEventsFromParsed(parsed: unknown, client: LockedHookClient): string[] {
+  if (!isRecordObj(parsed)) return [];
+  const events = new Set<string>();
+
+  if (client === "Antigravity") {
+    // Antigravity `.agents/hooks.json` maps `<named-hook>: { PreToolUse: [...], PostToolUse: [...] }`
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k === "hooks" && isRecordObj(v)) {
+        for (const ev of Object.keys(v)) events.add(ev);
+      } else if (isRecordObj(v)) {
+        for (const ev of Object.keys(v)) {
+          if (ev !== "enabled" && ev !== "description") events.add(ev);
+        }
+      }
+    }
+  } else if (isRecordObj(parsed["hooks"])) {
+    for (const ev of Object.keys(parsed["hooks"])) events.add(ev);
+  }
+
+  return [...events].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function containsCanaryWireHookDeep(v: unknown, depth = 0): boolean {
+  if (depth > 8 || v === null || v === undefined) return false;
+  if (typeof v === "string") return CANARYWIRE_HOOK_CMD_RE.test(v);
+  if (Array.isArray(v)) return v.some((x) => containsCanaryWireHookDeep(x, depth + 1));
+  if (typeof v === "object") {
+    return Object.values(v as Record<string, unknown>).some((x) => containsCanaryWireHookDeep(x, depth + 1));
+  }
+  return false;
+}
+
+/**
+ * Collect canonical RFC 8785 digests of all present 6-client native agent hook
+ * configurations (Claude Code, Cursor, Gemini CLI, Windsurf, Antigravity, Codex).
+ */
+export function collectControlPlaneHooks(opts: {
+  baseDir: string;
+  home: string;
+  env: NodeJS.ProcessEnv;
+  targetMode: "machine" | "target";
+  display: (p: string) => string;
+}): Record<string, LockedHookConfigEntry> {
+  const candidates: Array<{ client: LockedHookClient; path: string; settingsContainerOnly?: boolean }> = [
+    { client: "Claude Code", path: join(opts.baseDir, ".claude", "settings.json"), settingsContainerOnly: true },
+    { client: "Claude Code", path: join(opts.baseDir, ".claude", "settings.local.json"), settingsContainerOnly: true },
+    { client: "Cursor", path: join(opts.baseDir, ".cursor", "hooks.json") },
+    { client: "Gemini CLI", path: join(opts.baseDir, ".gemini", "settings.json"), settingsContainerOnly: true },
+    { client: "Windsurf", path: join(opts.baseDir, ".windsurf", "hooks.json") },
+    { client: "Antigravity", path: join(opts.baseDir, ".agents", "hooks.json") },
+    { client: "Antigravity", path: join(opts.baseDir, ".agent", "hooks.json") },
+    { client: "Codex", path: join(opts.baseDir, ".codex", "hooks.json") },
+  ];
+
+  if (opts.targetMode === "machine") {
+    const codexHome = resolveCodexHome({ home: opts.home, env: opts.env });
+    candidates.push(
+      { client: "Claude Code", path: join(opts.home, ".claude", "settings.json"), settingsContainerOnly: true },
+      { client: "Cursor", path: join(opts.home, ".cursor", "hooks.json") },
+      { client: "Gemini CLI", path: join(opts.home, ".gemini", "settings.json"), settingsContainerOnly: true },
+      { client: "Windsurf", path: join(opts.home, ".codeium", "windsurf", "hooks.json") },
+      { client: "Antigravity", path: join(opts.home, ".gemini", "config", "hooks.json") },
+      { client: "Codex", path: join(codexHome, "hooks.json") },
+    );
+  }
+
+  const seenPaths = new Set<string>();
+  const entries: LockedHookConfigEntry[] = [];
+
+  for (const cand of candidates) {
+    const abs = resolve(cand.path);
+    const dedupe = abs.toLowerCase();
+    if (seenPaths.has(dedupe) || !existsSync(abs)) continue;
+    seenPaths.add(dedupe);
+
+    let rawText: string;
+    try {
+      rawText = readFileSync(abs, "utf8");
+    } catch {
+      continue;
+    }
+
+    let parsed: unknown;
+    let parseOk = false;
+    try {
+      parsed = parseJsonc(rawText);
+      parseOk = true;
+    } catch {
+      parseOk = false;
+    }
+
+    // For multi-purpose `settings.json` files (Claude/Gemini), only lock as a hook config when a `hooks` block exists,
+    // and hash strictly `{ hooks: parsed.hooks }` so unrelated UI theme edits never trigger false tamper alarms.
+    if (cand.settingsContainerOnly && parseOk) {
+      if (!isRecordObj(parsed) || !isRecordObj(parsed["hooks"])) continue;
+      const hookSection = parsed["hooks"];
+      const key = normalizePosixPath(opts.display(abs));
+      entries.push({
+        key,
+        client: cand.client,
+        events: extractHookEventsFromParsed(parsed, cand.client),
+        hasCanaryWireGuard: containsCanaryWireHookDeep(hookSection),
+        digest: canonicalHash({ hooks: hookSection }),
+      });
+      continue;
+    }
+
+    const key = normalizePosixPath(opts.display(abs));
+    entries.push({
+      key,
+      client: cand.client,
+      events: parseOk ? extractHookEventsFromParsed(parsed, cand.client) : [],
+      hasCanaryWireGuard: parseOk ? containsCanaryWireHookDeep(parsed) : CANARYWIRE_HOOK_CMD_RE.test(rawText),
+      digest: parseOk ? canonicalHash(parsed) : sha256Hex(rawText),
+    });
+  }
+
+  entries.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const out: Record<string, LockedHookConfigEntry> = {};
+  for (const e of entries) out[e.key] = e;
+  return out;
+}
+
+/**
+ * Collect canonical RFC 8785 snapshot of `.canarywirerc.json` policy file if present.
+ */
+export function collectControlPlanePolicy(opts: {
+  baseDir: string;
+  display: (p: string) => string;
+}): LockedPolicySnapshot | undefined {
+  const rcPath = resolve(opts.baseDir, ".canarywirerc.json");
+  if (!existsSync(rcPath)) return undefined;
+  let rawText: string;
+  try {
+    rawText = readFileSync(rcPath, "utf8");
+  } catch {
+    return undefined;
+  }
+
+  let digest: string;
+  let policyVersion: 2 | 3 | undefined;
+  try {
+    const parsed = parseJsonc(rawText);
+    digest = canonicalHash(parsed);
+    if (isRecordObj(parsed) && (parsed["policyVersion"] === 2 || parsed["policyVersion"] === 3)) {
+      policyVersion = parsed["policyVersion"];
+    }
+  } catch {
+    digest = sha256Hex(rawText);
+  }
+
+  return {
+    path: normalizePosixPath(opts.display(rcPath)),
+    ...(policyVersion !== undefined ? { policyVersion } : {}),
+    digest,
+  };
+}
+
+/**
+ * Collect canonical snapshots of declared remote MCP `/mcp/<slug>` proxy routes
+ * (project-local `.canarywire/routes.json`, explicit `--routes-file`, or machine routes).
+ * Raw upstream header secrets are hashed locally and NEVER written to the lockfile.
+ */
+export function collectControlPlaneRoutes(opts: {
+  baseDir: string;
+  routesPath?: string;
+  targetMode: "machine" | "target";
+}): Record<string, LockedRouteEntry> {
+  const candidatePath = opts.routesPath
+    ? resolve(opts.routesPath)
+    : existsSync(join(opts.baseDir, ".canarywire", "routes.json"))
+      ? join(opts.baseDir, ".canarywire", "routes.json")
+      : opts.targetMode === "machine"
+        ? defaultRoutesPath()
+        : undefined;
+
+  if (!candidatePath || !existsSync(candidatePath)) return {};
+
+  const loaded = loadRoutesFile(candidatePath);
+  if (loaded.length === 0) return {};
+
+  const entries: LockedRouteEntry[] = loaded.map((r) => {
+    const maskedUrl = r.upstreamUrl.replace(/\/\/([^:/@]+):[^@]+@/, "//$1:****@");
+    const hdrKeys = Object.keys(r.headers ?? {}).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const digest = canonicalHash({
+      slug: r.slug,
+      upstreamUrl: r.upstreamUrl,
+      mode: r.mode ?? "block",
+      dlp: r.dlp ?? null,
+      taint: r.taint !== false,
+      allowTools: r.allowTools ?? [],
+      denyTools: r.denyTools ?? [],
+      headerKeys: hdrKeys,
+      headersDigest: canonicalHash(r.headers ?? {}),
+      client: r.client ?? null,
+    });
+    return {
+      slug: r.slug,
+      upstreamUrl: maskedUrl,
+      mode: r.mode ?? "block",
+      ...(r.dlp ? { dlp: r.dlp } : {}),
+      ...(r.client ? { client: r.client } : {}),
+      digest,
+    };
+  });
+
+  entries.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const out: Record<string, LockedRouteEntry> = {};
+  for (const e of entries) out[e.slug] = e;
+  return out;
+}
+
+export function describeHookConfigFile(filePath: string): string {
+  return basename(dirname(filePath)) + "/" + basename(filePath);
 }

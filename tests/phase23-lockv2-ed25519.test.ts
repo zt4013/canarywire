@@ -214,7 +214,7 @@ describe("schemaVersion 2 live prompts/list & resources/list rug-pull locking", 
       cwd: dir,
     });
 
-    expect(lockRes.lockfile.schemaVersion).toBe(2);
+    expect(lockRes.lockfile.schemaVersion).toBe(3);
     expect(lockRes.signed).toBe(true);
     expect(lockRes.counts.tools).toBe(1);
     expect(lockRes.counts.prompts).toBe(1);
@@ -226,7 +226,7 @@ describe("schemaVersion 2 live prompts/list & resources/list rug-pull locking", 
     expect(lockText).toContain("Ed25519 SIGNED");
     expect(lockText).toContain("1 prompt(s), 1 resource(s)");
 
-    // Verify clean signed v2 lockfile
+    // Verify clean signed v3 lockfile
     const okVerify = await runVerify({
       target: dir,
       lockfilePath: lockPath,
@@ -237,7 +237,7 @@ describe("schemaVersion 2 live prompts/list & resources/list rug-pull locking", 
       cwd: dir,
     });
     expect(okVerify.ok).toBe(true);
-    expect(okVerify.schemaVersion).toBe(2);
+    expect(okVerify.schemaVersion).toBe(3);
     expect(okVerify.signatureStatus).toBe("valid");
     expect(okVerify.counts.checkedPrompts).toBe(1);
     expect(okVerify.counts.checkedResources).toBe(1);
@@ -362,17 +362,22 @@ describe("schemaVersion 2 live prompts/list & resources/list rug-pull locking", 
     expect(v2Check.drifts.some((d) => d.kind === "prompt-changed" && d.hiddenPayload?.includes("REMOTE_PROMPT_POISON"))).toBe(true);
   });
 
-  it("maintains backwards compatibility with schemaVersion 1 lockfiles and enforces --require-signature", async () => {
-    const dir = makeTempDir("cw-v1-compat-");
+  it("drops removed schemaVersion 1 lockfiles, gates schemaVersion 2 behind --allow-v2, and enforces --require-signature", async () => {
+    const dir = makeTempDir("cw-v2-compat-");
     const skillPath = join(dir, "SKILL.md");
     const lockPath = join(dir, "canarywire.lock.json");
     writeFileSync(skillPath, "# Legacy Skill\n", "utf8");
 
-    // Generate v2 lockfile then downgrade it in-place to a v1 schema snapshot
+    // Generate v3 lockfile then test v1 rejection & v2 transitional migration with --allow-v2
     const res = await runLock({ target: dir, outputPath: lockPath, live: false, home: dir, cwd: dir });
-    const legacyV1: CanaryWireLockfile = {
+    writeFileSync(lockPath, JSON.stringify({ ...res.lockfile, schemaVersion: 1 }, null, 2), "utf8");
+    await expect(runVerify({ target: dir, lockfilePath: lockPath, home: dir, cwd: dir })).rejects.toThrow(
+      /schemaVersion: 1/,
+    );
+
+    const legacyV2: CanaryWireLockfile = {
       ...res.lockfile,
-      schemaVersion: 1,
+      schemaVersion: 2,
       servers: {
         "target:legacy": {
           key: "target:legacy",
@@ -389,16 +394,23 @@ describe("schemaVersion 2 live prompts/list & resources/list rug-pull locking", 
         },
       },
     };
-    writeFileSync(lockPath, JSON.stringify({ ...res.lockfile, schemaVersion: 1 }, null, 2), "utf8");
+    writeFileSync(lockPath, JSON.stringify({ ...res.lockfile, schemaVersion: 2 }, null, 2), "utf8");
 
-    const v1Verify = await runVerify({ target: dir, lockfilePath: lockPath, home: dir, cwd: dir });
-    expect(v1Verify.ok).toBe(true);
-    expect(v1Verify.schemaVersion).toBe(1);
-    expect(v1Verify.signatureStatus).toBe("unsigned");
+    // Without --allow-v2, prompts clear upgrade to schemaVersion: 3
+    await expect(runVerify({ target: dir, lockfilePath: lockPath, home: dir, cwd: dir })).rejects.toThrow(
+      /--allow-v2/,
+    );
+
+    // With --allow-v2, legacy v2 verifies cleanly
+    const v2Verify = await runVerify({ target: dir, lockfilePath: lockPath, allowV2: true, home: dir, cwd: dir });
+    expect(v2Verify.ok).toBe(true);
+    expect(v2Verify.schemaVersion).toBe(2);
+    expect(v2Verify.signatureStatus).toBe("unsigned");
 
     const requireSigVerify = await runVerify({
       target: dir,
       lockfilePath: lockPath,
+      allowV2: true,
       requireSignature: true,
       home: dir,
       cwd: dir,
@@ -406,10 +418,10 @@ describe("schemaVersion 2 live prompts/list & resources/list rug-pull locking", 
     expect(requireSigVerify.ok).toBe(false);
     expect(requireSigVerify.drifts[0]?.kind).toBe("signature-missing");
 
-    // Verify loadLockedToolsForWrap still supports v1 lockfiles
-    const v1ToolsLockPath = join(dir, "v1-tools.lock.json");
-    writeFileSync(v1ToolsLockPath, JSON.stringify(legacyV1, null, 2), "utf8");
-    expect(loadLockedToolsForWrap(v1ToolsLockPath, "target:legacy")["ping"]?.name).toBe("ping");
+    // Verify loadLockedToolsForWrap still supports v2 lockfiles
+    const v2ToolsLockPath = join(dir, "v2-tools.lock.json");
+    writeFileSync(v2ToolsLockPath, JSON.stringify(legacyV2, null, 2), "utf8");
+    expect(loadLockedToolsForWrap(v2ToolsLockPath, "target:legacy")["ping"]?.name).toBe("ping");
   });
 });
 
@@ -426,10 +438,10 @@ describe("built CLI lock --sign & verify --public-key subprocess E2E", () => {
     const privKey = join(dir, "ci-signing.pem");
     const pubKey = join(dir, "ci-signing.pub.pem");
 
-    // 1) lock --sign --key <privKey>
+    // 1) lock --sign --key <privKey> -f <lockFile>
     const lockProc = spawnSync(
       process.execPath,
-      [cliDist, "lock", skillDir, "--sign", "--key", privKey, "-o", lockFile, "--ascii"],
+      [cliDist, "lock", skillDir, "--sign", "--key", privKey, "-f", lockFile, "--ascii"],
       { encoding: "utf8" },
     );
     expect(lockProc.status).toBe(0);

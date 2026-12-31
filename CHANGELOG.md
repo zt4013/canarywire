@@ -3,6 +3,28 @@
 All notable changes to **CanaryWire** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `v1.0.0`, CanaryWire adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] - 2026-12-31
+
+### Added
+- **Multi-Agent Session Lineage, Swarm Split-Exfil & Monotonic Capability Attenuation (`src/core/lineage.ts`)**:
+  - 4-channel parent/child Session Lineage DAG (`explicit` hook parent IDs, `handoff` pre-registration on `Task` / `Agent` / `invoke_subagent` / `swarm` / `spawn_agent` / `send_message` / `send_input` with `parent_tool_use_id` precision binding and multi-slot `swarm n:k` fan-out, `env` process-tree `CANARYWIRE_PARENT_SESSION` & HMAC-SHA256 signed `CANARYWIRE_CAP_CEILING`, and optional `workspace-strict` mode).
+  - Transitive ancestor taint inheritance + root-level **Swarm Split-Exfil** interval aggregation in both Live Shield Daemon RAM (`/api/lineage`, `/api/lineage/handoff`) and offline `0600` zero-plaintext HMAC blind stores (`~/.canarywire/hook-sessions/lineage.json`).
+  - Monotonic capability ceiling lattice ($C_{\text{child}} = C_{\text{parent}} \sqcap C_{\text{role}}$) with exact multi-layer `fsAllowWrite` / `allowTools` glob intersection, built-in read-only/offline subagent role presets (`research`, `explorer`, `auditor`, `reviewer`, etc.), custom `.canarywirerc.json` `lineage.roles`, and fail-closed rejection of tampered `CANARYWIRE_CAP_CEILING` tokens (`-32006` / exit `2`).
+- **OpenAI Codex First-Class Runtime Support (6-Client Native Matrix)**:
+  - Expands native hook support from 5 to **6 coding agent dialects** (`--client codex`, `--hook-clients ...,codex|all`): Claude Code, Cursor, Gemini CLI, Windsurf Cascade, Antigravity, and **OpenAI Codex** (`.codex/hooks.json` & `$CODEX_HOME/hooks.json`, auto-surfacing `/hooks` trust guidance in `init` and `doctor`).
+  - Adds Codex V4A `apply_patch` (`*** Add/Update/Delete File:`, `*** Move to:`) & unified diff target-path extraction, array-valued `shell` command normalization, `.codex/hooks.json` + `.codex/config.toml` self-tamper protection, and comment-preserving lossless TOML MCP wrapping, `--proxy-remote`, and `unwrap`.
+- **100% Local `127.0.0.1` Two-Stage Semantic Intent Judge & `policyVersion: 3` Conditional Engine (`src/core/intent-judge.ts`, `src/core/policy.ts`)**:
+  - Zero-dependency `node:http` local model judge supporting `ollama` (`:11434`) and `openai-local` (`:1234` — llama.cpp / LM Studio / vLLM), **disabled by default** (`enabled: false`), strictly loopback-locked (`127.0.0.1`/`localhost`/`[::1]`), with Stage-1 deterministic fast gate (`0` HTTP calls for ordinary dev actions), pre-judge DLP + `SessionTaintTracker.scrubTaintedValues()` placeholder scrubbing, random anti-injection tags, LRU decision cache, `UserPromptSubmit` / `beforeSubmitPrompt` / `pre_user_prompt` goal anchoring, and `init --with-judge` / `--migrate` + `doctor` probing.
+  - Declarative `policyVersion: 3` `rules[]` (`when -> then` across `tainted`, `toolName`, `toolCategory`, `path`, `domain`, `agentRole`, `phase`, `minDepth` with deterministic `block > prompt > judge > audit > allow` precedence), seamlessly reading legacy `v2` `.canarywirerc.json` files.
+- **`schemaVersion: 3` Full-Control-Plane Ed25519 Lockfiles (`src/core/lockfile.ts`, `lock.ts`, `verify.ts`)**:
+  - Pins canonical RFC 8785 digests of 6-client native hook configs (`hooks`), `.canarywirerc.json` (`policy`), and remote MCP `/mcp/<slug>` routes (`routes`) alongside MCP tools/prompts/resources and skills under one Ed25519 signature — catching `hook-config-tampered`, `policy-modified`, and `route-modified` drift in CI (`exit 2`).
+- **Deterministic Reproducible `.vsix` `3.0.0` & Programmatic `tsup` Builds (`scripts/build-vscode.mjs`, `scripts/build-sea.mjs`, `tests/global-setup.ts`)**:
+  - Eliminates internal `node_modules/tsup/dist/cli-default.js` coupling in favor of official programmatic `tsup` `build()`, fixes ZIP archive timestamps (`SOURCE_DATE_EPOCH` / deterministic UTC epoch) for byte-for-byte identical `.vsix` builds, and upgrades `packages/vscode-shield` to `3.0.0` with multi-agent lineage taint badges (`TAINTED (1 root + N subagents)`), semantic judge block details, and local `canarywire` PATH detection.
+
+### Breaking Changes
+- **Lockfile `schemaVersion: 1` removed; `schemaVersion: 3` is now default**: `canarywire lock` writes `schemaVersion: 3`. `canarywire verify` rejects `schemaVersion: 1` and prompts upgrading `schemaVersion: 2` (`canarywire lock --sign`), while offering a transitional `--allow-v2` flag (and `allow-v2: true` in `action.yml`).
+- **Orthogonal `-f, --lockfile` vs `-o, --out` CLI contract & pure `stdout`**: Across all 12 commands, `-f, --lockfile` exclusively specifies the lockfile path (including `canarywire lock -f <path>`), while `-o, --out` exclusively writes command reports (JSON, SARIF, HTML, or text) and prints `Wrote <label>: <path>` exclusively to **`stderr`**. Mutually exclusive flags (e.g. `scan --wall-of-shame --demo`, `init --hook-only --wrap-only`, `lock --live --no-live`) fail fast with exit code `64`.
+
 ## [2.2.0] - 2026-12-27
 
 ### Added

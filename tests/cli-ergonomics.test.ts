@@ -117,6 +117,8 @@ describe("CLI per-command flag validation & layered --help ergonomics", () => {
 
     const lockRes = runCli(["lock", skillDir, "-f", lockPath, "--json", "-o", lockReportPath]);
     expect(lockRes.status).toBe(0);
+    expect(lockRes.stdout).toBe("");
+    expect(lockRes.stderr).toContain("Wrote JSON lock report:");
     expect(existsSync(lockPath)).toBe(true);
     expect(existsSync(lockReportPath)).toBe(true);
 
@@ -125,12 +127,14 @@ describe("CLI per-command flag validation & layered --help ergonomics", () => {
       written: boolean;
       counts: { files: number };
     };
-    expect(lockFileObj.schemaVersion).toBe(2);
+    expect(lockFileObj.schemaVersion).toBe(3);
     expect(reportFileObj.written).toBe(true);
     expect(reportFileObj.counts.files).toBe(1);
 
     const verifyRes = runCli(["verify", skillDir, "-f", lockPath, "-o", verifyTextPath, "--ascii"]);
     expect(verifyRes.status).toBe(0);
+    expect(verifyRes.stdout).toBe("");
+    expect(verifyRes.stderr).toContain("Wrote verify report:");
     expect(readFileSync(verifyTextPath, "utf8")).toContain("CANARYWIRE VERIFY");
   });
 });

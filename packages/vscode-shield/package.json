@@ -1,8 +1,8 @@
 {
   "name": "canarywire-vscode-shield",
   "displayName": "CanaryWire Live Shield",
-  "description": "Little Snitch status bar & real-time --mode prompt tool approval popups for AI coding agents (VS Code, Cursor, Windsurf, Antigravity). 100% local, zero telemetry.",
-  "version": "2.2.0",
+  "description": "Little Snitch status bar, multi-agent lineage taint radar & real-time --mode prompt / local semantic judge approvals for AI coding agents (VS Code, Cursor, Windsurf, Antigravity). 100% local, zero telemetry.",
+  "version": "3.0.0",
   "publisher": "zt4013",
   "icon": "icon.png",
   "galleryBanner": {
@@ -42,7 +42,9 @@
     "claude",
     "cursor",
     "windsurf",
-    "antigravity"
+    "antigravity",
+    "codex",
+    "multi-agent"
   ],
   "activationEvents": [
     "onStartupFinished"

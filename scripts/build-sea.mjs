@@ -13,6 +13,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "tsup";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "build-sea");
@@ -27,24 +28,22 @@ function run(cmd, args) {
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
-// 1. Bundle single-file CJS entrypoint for Node.js SEA
-const tsupEntry = join(root, "node_modules", "tsup", "dist", "cli-default.js");
-run(process.execPath, [
-  tsupEntry,
-  "src/cli.ts",
-  "--format",
-  "cjs",
-  "--platform",
-  "node",
-  "--target",
-  "node20",
-  "--out-dir",
+// 1. Bundle single-file CJS entrypoint for Node.js SEA via official tsup build() API
+await build({
+  entry: { cli: join(root, "src", "cli.ts") },
+  config: false,
+  format: ["cjs"],
+  platform: "node",
+  target: "node20",
   outDir,
-  "--no-splitting",
-  "--no-dts",
-  "--define.__CANARYWIRE_VERSION__",
-  JSON.stringify(pkg.version),
-]);
+  splitting: false,
+  dts: false,
+  noExternal: [/.*/],
+  tsconfig: join(root, "tsconfig.json"),
+  define: {
+    __CANARYWIRE_VERSION__: JSON.stringify(pkg.version),
+  },
+});
 
 // 2. Generate SEA preparation blob
 const seaConfigPath = join(outDir, "sea-config.json");

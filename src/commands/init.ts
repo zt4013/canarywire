@@ -2241,17 +2241,28 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
         generatedAt?: string;
         servers?: Record<string, unknown>;
         files?: Record<string, unknown>;
+        hooks?: Record<string, unknown>;
+        policy?: unknown;
         signature?: { keyId?: string };
       };
       const srvCount = Object.keys(parsed.servers ?? {}).length;
       const fileCount = Object.keys(parsed.files ?? {}).length;
+      const hookCount = Object.keys(parsed.hooks ?? {}).length;
+      const cpTag =
+        parsed.schemaVersion === 3
+          ? `, ${hookCount} hook(s)${parsed.policy ? ", policy locked" : ""}`
+          : "";
       const sigTag = parsed.signature?.keyId ? `, Ed25519 signed (${parsed.signature.keyId})` : "";
       checks.push({
         id: "lockfile",
         label: "Lockfile",
-        status: parsed.schemaVersion === 1 || parsed.schemaVersion === 2 ? "ok" : "warn",
-        summary: `${display(lockfilePath)} (v${String(parsed.schemaVersion ?? "?")}, ${srvCount} server(s), ${fileCount} file(s)${sigTag})`,
-        ...(parsed.generatedAt ? { detail: `Generated: ${parsed.generatedAt}` } : {}),
+        status: parsed.schemaVersion === 3 ? "ok" : "warn",
+        summary: `${display(lockfilePath)} (v${String(parsed.schemaVersion ?? "?")}, ${srvCount} server(s), ${fileCount} file(s)${cpTag}${sigTag})`,
+        ...(parsed.schemaVersion !== 3
+          ? { detail: "Run `canarywire lock --sign` to upgrade lockfile to schemaVersion: 3 (full control-plane locking)." }
+          : parsed.generatedAt
+            ? { detail: `Generated: ${parsed.generatedAt}` }
+            : {}),
       });
     } catch (e) {
       checks.push({

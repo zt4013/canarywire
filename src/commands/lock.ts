@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { discoverMachine, discoverTarget } from "../adapters/discover";
@@ -8,6 +8,9 @@ import {
   buildPromptSnapshot,
   buildResourceSnapshot,
   buildToolSnapshot,
+  collectControlPlaneHooks,
+  collectControlPlanePolicy,
+  collectControlPlaneRoutes,
   commandSummary,
   computeServerCommandHash,
   ensureSigningKeyPair,
@@ -42,6 +45,7 @@ export interface LockOptions {
   timeoutMs?: number;
   settleMs?: number;
   allowedDomains?: string[];
+  routesPath?: string;
   home?: string;
   cwd?: string;
   platform?: NodeJS.Platform;
@@ -73,6 +77,9 @@ export interface LockResult {
     prompts: number;
     resources: number;
     files: number;
+    hooks?: number;
+    policyLocked?: boolean;
+    routes?: number;
   };
   warnings: LockWarning[];
 }
@@ -303,8 +310,39 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
   const files: Record<string, LockedFileEntry> = {};
   for (const f of fileEntries) files[f.key] = f;
 
+  // v3 Full-Control-Plane snapshots: 6-client native agent hooks, `.canarywirerc.json`, and routes
+  const controlBaseDir = (() => {
+    if (!options.target) return cwd;
+    const absT = resolve(options.target);
+    try {
+      return existsSync(absT) && statSync(absT).isDirectory() ? absT : dirname(absT);
+    } catch {
+      return cwd;
+    }
+  })();
+
+  const hooks = collectControlPlaneHooks({
+    baseDir: controlBaseDir,
+    home,
+    env: ctx.env,
+    targetMode,
+    display,
+  });
+  const policy = collectControlPlanePolicy({
+    baseDir: controlBaseDir,
+    display,
+  });
+  const routes = collectControlPlaneRoutes({
+    baseDir: controlBaseDir,
+    routesPath: options.routesPath,
+    targetMode,
+  });
+
+  const hooksCount = Object.keys(hooks).length;
+  const routesCount = Object.keys(routes).length;
+
   let lockfile: CanaryWireLockfile = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     tool: "canarywire",
     version: packageVersion(),
     generatedAt: new Date().toISOString(),
@@ -312,6 +350,9 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
     live,
     servers,
     files,
+    ...(hooksCount > 0 ? { hooks } : {}),
+    ...(policy ? { policy } : {}),
+    ...(routesCount > 0 ? { routes } : {}),
   };
 
   let signed = false;
@@ -348,6 +389,9 @@ export async function runLock(options: LockOptions = {}): Promise<LockResult> {
       prompts: totalPrompts,
       resources: totalResources,
       files: fileEntries.length,
+      hooks: hooksCount,
+      policyLocked: Boolean(policy),
+      routes: routesCount,
     },
     warnings,
   };

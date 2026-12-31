@@ -27,6 +27,15 @@ export interface ShieldTaintSummary {
   sources: ShieldTaintSource[];
 }
 
+export interface ShieldSessionLineage {
+  parentSessionId?: string;
+  rootSessionId?: string;
+  ancestors?: string[];
+  childSessionIds?: string[];
+  depth?: number;
+  agentRole?: string;
+}
+
 export interface ShieldSession {
   sessionId: string;
   sessionName: string;
@@ -37,6 +46,7 @@ export interface ShieldSession {
   eventCount: number;
   blockedCount: number;
   taint: ShieldTaintSummary;
+  lineage?: ShieldSessionLineage;
 }
 
 export interface ShieldRoute {
@@ -254,15 +264,23 @@ export function computeShieldBadgeState(snap: ShieldSnapshot): ShieldBadgePresen
   const taintedSessions = snap.sessions.filter((s) => s.taint?.tainted);
   const taintedRoutes = snap.routes.filter((r) => r.tainted);
   const totalTainted = taintedSessions.length + taintedRoutes.length;
+  const taintedRoots = taintedSessions.filter((s) => !s.lineage?.parentSessionId && (s.lineage?.depth ?? 0) === 0);
+  const taintedSubagents = taintedSessions.filter((s) => Boolean(s.lineage?.parentSessionId) || (s.lineage?.depth ?? 0) > 0);
   const totalBlocked = snap.events.filter((e) => e.event.action === "blocked").length;
+  const lastJudgeBlock = [...snap.events]
+    .reverse()
+    .find((e) => e.event.kind === "intent-judge" && e.event.action === "blocked");
 
   const lines: string[] = [
     `**CanaryWire Live Shield${snap.version ? ` v${snap.version}` : ""}** · \`${snap.daemonUrl ?? "127.0.0.1:8788"}\``,
     "",
-    `- **Sessions**: ${snap.sessions.length} active (${taintedSessions.length} tainted)`,
+    `- **Sessions**: ${snap.sessions.length} active (${taintedSessions.length} tainted${taintedSubagents.length > 0 ? `, ${taintedSubagents.length} subagent(s)` : ""})`,
     `- **Remote Routes**: ${snap.routes.length} mounted${snap.routes.length > 0 ? ` (${snap.routes.map((r) => `\`/mcp/${r.slug}\``).join(", ")})` : ""}`,
     `- **Blocked Threats**: ${totalBlocked} · **Events**: ${snap.events.length}`,
   ];
+  if (lastJudgeBlock) {
+    lines.push(`- **Last Semantic Judge Block**: ${lastJudgeBlock.event.summary} — ${lastJudgeBlock.event.detail}`);
+  }
 
   if (pendingCount > 0) {
     const top = snap.pendingApprovals[0]!;
@@ -285,11 +303,16 @@ export function computeShieldBadgeState(snap: ShieldSnapshot): ShieldBadgePresen
     if (sources.length > 0) {
       lines.push(`- **Taint Sources**: ${sources.join(", ")}`);
     }
-    lines.push("", "_Cross-tool & split-exfil taint guard armed._");
+    lines.push("", "_Multi-agent lineage & split-exfil taint guard armed._");
+
+    const taintedBadgeText =
+      taintedSubagents.length > 0
+        ? `$(flame) CanaryWire: TAINTED (${taintedRoots.length} root + ${taintedSubagents.length} subagent${taintedSubagents.length > 1 ? "s" : ""})`
+        : `$(flame) CanaryWire: TAINTED (${totalTainted})`;
 
     return {
       mode: "tainted",
-      text: `$(flame) CanaryWire: TAINTED (${totalTainted})`,
+      text: taintedBadgeText,
       backgroundKind: "error",
       tooltipMarkdown: lines.join("\n"),
     };

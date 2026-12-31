@@ -248,7 +248,7 @@ describe("built CLI lock/verify subprocess exit codes", () => {
     const lockFile = join(dir, "canarywire.lock.json");
     writeFileSync(skillFile, "# Initial\nClean.\n", "utf8");
 
-    const lockProc = spawnSync(process.execPath, [cliDist, "lock", skillDir, "-o", lockFile, "--ascii"], {
+    const lockProc = spawnSync(process.execPath, [cliDist, "lock", skillDir, "-f", lockFile, "--ascii"], {
       encoding: "utf8",
     });
     expect(lockProc.status).toBe(0);

@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "tsup";
 
 function newestMtimeMs(dirOrFile: string): number {
   let st;
@@ -20,7 +20,7 @@ function newestMtimeMs(dirOrFile: string): number {
   return newest;
 }
 
-export default function setup(): void {
+export default async function setup(): Promise<void> {
   if (process.env["CANARYWIRE_SKIP_TEST_BUILD"] === "1") return;
 
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -33,13 +33,25 @@ export default function setup(): void {
   );
 
   if (distMtime === 0 || srcNewest > distMtime) {
-    const tsupCli = join(root, "node_modules", "tsup", "dist", "cli-default.js");
-    try {
-      execFileSync(process.execPath, [tsupCli], { cwd: root, stdio: "pipe" });
-    } catch (err) {
-      const stderr = (err as { stderr?: Buffer | string }).stderr;
-      const detail = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : (stderr ?? "");
-      throw new Error(`Failed to build dist/cli.js in Vitest globalSetup:\n${detail || (err as Error).message}`);
-    }
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
+    await build({
+      entry: { cli: join(root, "src", "cli.ts") },
+      config: false,
+      format: ["esm"],
+      platform: "node",
+      target: "node20",
+      outDir: join(root, "dist"),
+      clean: true,
+      sourcemap: false,
+      minify: false,
+      splitting: false,
+      dts: false,
+      silent: true,
+      noExternal: [/.*/],
+      tsconfig: join(root, "tsconfig.json"),
+      define: {
+        __CANARYWIRE_VERSION__: JSON.stringify(pkg.version),
+      },
+    });
   }
 }

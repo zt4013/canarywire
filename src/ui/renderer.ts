@@ -218,6 +218,13 @@ export function renderLockReport(result: LockResult, opts: Pick<RenderOptions, "
       `Locked: ${result.counts.servers} server(s) (${result.counts.liveProbedServers} live, ${result.counts.tools} tool(s)${extraLive}) · ${result.counts.files} file(s)`,
     ),
   );
+  if ((result.counts.hooks ?? 0) > 0 || result.counts.policyLocked || (result.counts.routes ?? 0) > 0) {
+    lines.push(
+      line(
+        `Control Plane: ${result.counts.hooks ?? 0} hook config(s) · policy ${result.counts.policyLocked ? "LOCKED" : "none"} · ${result.counts.routes ?? 0} route(s)`,
+      ),
+    );
+  }
   if (result.signed && result.signatureKeyId) {
     lines.push(
       line(`Signature ${paint(`Ed25519 SIGNED (keyId: ${result.signatureKeyId})`, ANSI.green + ANSI.bold)}`),
@@ -281,6 +288,17 @@ export function renderVerifyReport(report: VerifyReport, opts: Pick<RenderOption
       `Checked: ${report.counts.checkedServers} server(s) · ${report.counts.checkedTools} live tool(s)${extraChecked} · ${report.counts.checkedFiles} file(s)`,
     ),
   );
+  if (
+    (report.counts.checkedHooks ?? 0) > 0 ||
+    report.counts.checkedPolicy ||
+    (report.counts.checkedRoutes ?? 0) > 0
+  ) {
+    lines.push(
+      line(
+        `Control Plane: ${report.counts.checkedHooks ?? 0} hook config(s) · policy ${report.counts.checkedPolicy ? "CHECKED" : "none"} · ${report.counts.checkedRoutes ?? 0} route(s)`,
+      ),
+    );
+  }
   if (report.signatureStatus === "valid" && report.signatureKeyId) {
     lines.push(
       line(`Signature ${paint(`Ed25519 VALID (keyId: ${report.signatureKeyId})`, ANSI.green + ANSI.bold)}`),

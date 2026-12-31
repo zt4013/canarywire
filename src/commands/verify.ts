@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { discoverMachine, discoverTarget } from "../adapters/discover";
@@ -8,6 +8,9 @@ import { scanInjection } from "../core/injection";
 import {
   buildPromptSnapshot,
   buildResourceSnapshot,
+  collectControlPlaneHooks,
+  collectControlPlanePolicy,
+  collectControlPlaneRoutes,
   commandSummary,
   computeServerCommandHash,
   makeServerKey,
@@ -46,6 +49,15 @@ export type DriftKind =
   | "file-added"
   | "file-removed"
   | "file-modified"
+  | "hook-config-tampered"
+  | "hook-config-removed"
+  | "hook-config-added"
+  | "policy-modified"
+  | "policy-removed"
+  | "policy-added"
+  | "route-modified"
+  | "route-removed"
+  | "route-added"
   | "live-probe-failed";
 
 export interface VerifyDrift {
@@ -63,7 +75,7 @@ export interface VerifyDrift {
 export interface VerifyReport {
   tool: "canarywire";
   version: string;
-  schemaVersion?: 1 | 2;
+  schemaVersion?: 2 | 3;
   generatedAt: string;
   durationMs: number;
   lockfilePath: string;
@@ -79,6 +91,9 @@ export interface VerifyReport {
     checkedPrompts?: number;
     checkedResources?: number;
     checkedFiles: number;
+    checkedHooks?: number;
+    checkedPolicy?: boolean;
+    checkedRoutes?: number;
     drifts: number;
   };
 }
@@ -88,6 +103,9 @@ export interface VerifyOptions {
   lockfilePath?: string;
   publicKeyPath?: string;
   requireSignature?: boolean;
+  /** Transitional flag allowing legacy schemaVersion: 2 lockfiles during v3.0.0 migration. */
+  allowV2?: boolean;
+  routesPath?: string;
   live?: boolean;
   timeoutMs?: number;
   settleMs?: number;
@@ -309,7 +327,10 @@ function diffLiveResources(
   return currentMap.size;
 }
 
-function readAndValidateLockfile(lockfilePath: string): CanaryWireLockfile {
+function readAndValidateLockfile(
+  lockfilePath: string,
+  opts: { allowV2?: boolean } = {},
+): CanaryWireLockfile {
   if (!existsSync(lockfilePath)) {
     throw new Error(`lockfile not found: ${lockfilePath}. Run \`canarywire lock\` first.`);
   }
@@ -321,8 +342,18 @@ function readAndValidateLockfile(lockfilePath: string): CanaryWireLockfile {
   }
   const schemaVer =
     typeof raw === "object" && raw !== null ? (raw as { schemaVersion?: unknown }).schemaVersion : undefined;
-  if (schemaVer !== 1 && schemaVer !== 2) {
-    throw new Error(`unsupported or invalid lockfile schema in ${lockfilePath} (expected schemaVersion: 1 or 2)`);
+  if (schemaVer === 1) {
+    throw new Error(
+      `unsupported legacy lockfile schemaVersion: 1 in ${lockfilePath} (removed in CanaryWire v3.0.0). Run \`canarywire lock --sign\` to generate a schemaVersion: 3 lockfile.`,
+    );
+  }
+  if (schemaVer === 2 && !opts.allowV2) {
+    throw new Error(
+      `lockfile ${lockfilePath} uses schemaVersion: 2. Run \`canarywire lock --sign\` to upgrade lockfile to schemaVersion: 3 (or pass \`--allow-v2\` during migration).`,
+    );
+  }
+  if (schemaVer !== 2 && schemaVer !== 3) {
+    throw new Error(`unsupported or invalid lockfile schema in ${lockfilePath} (expected schemaVersion: 3)`);
   }
   const lf = raw as CanaryWireLockfile;
   if (typeof lf.servers !== "object" || lf.servers === null || typeof lf.files !== "object" || lf.files === null) {
@@ -336,7 +367,7 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
   const home = options.home ?? homedir();
   const cwd = options.cwd ?? process.cwd();
   const lockfilePath = resolve(options.lockfilePath ?? join(cwd, "canarywire.lock.json"));
-  const lockfile = readAndValidateLockfile(lockfilePath);
+  const lockfile = readAndValidateLockfile(lockfilePath, { allowV2: options.allowV2 });
 
   const ctx: DiscoverContext = {
     home,
@@ -625,6 +656,171 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
     }
   }
 
+  // 5) schemaVersion: 3 Full-Control-Plane Verification (6-Client Hooks, Policy, Remote Routes)
+  let checkedHooks = 0;
+  let checkedPolicy = false;
+  let checkedRoutes = 0;
+
+  if (lockfile.schemaVersion === 3) {
+    const controlBaseDir = (() => {
+      if (!options.target) return cwd;
+      const absT = resolve(options.target);
+      try {
+        return existsSync(absT) && statSync(absT).isDirectory() ? absT : dirname(absT);
+      } catch {
+        return cwd;
+      }
+    })();
+
+    // 5a) 6-Client Native Agent Hooks (`hooks`)
+    const lockedHooks = lockfile.hooks ?? {};
+    const currentHooks = collectControlPlaneHooks({
+      baseDir: controlBaseDir,
+      home,
+      env: ctx.env,
+      targetMode: lockfile.targetMode,
+      display,
+    });
+    checkedHooks = Object.keys(lockedHooks).length;
+
+    for (const [hookKey, lockedHook] of Object.entries(lockedHooks)) {
+      const curHook = currentHooks[hookKey];
+      if (!curHook) {
+        drifts.push({
+          kind: "hook-config-removed",
+          severity: "critical",
+          title: `Locked ${lockedHook.client} hook config was removed`,
+          subject: `hook:${lockedHook.client}`,
+          source: hookKey,
+          detail: "Native agent hook configuration pinned in canarywire.lock.json is missing.",
+          before: `${lockedHook.events.join(", ") || "hooks"} (${lockedHook.digest.slice(0, 19)})`,
+        });
+        continue;
+      }
+      if (curHook.digest !== lockedHook.digest) {
+        const guardDropped = lockedHook.hasCanaryWireGuard && !curHook.hasCanaryWireGuard;
+        drifts.push({
+          kind: "hook-config-tampered",
+          severity: "critical",
+          title: guardDropped
+            ? `Control-plane tamper: CanaryWire guard removed from ${lockedHook.client} hooks`
+            : `Locked ${lockedHook.client} hook configuration modified`,
+          subject: `hook:${lockedHook.client}`,
+          source: hookKey,
+          detail: guardDropped
+            ? "CanaryWire runtime hook command was removed or disabled from the client hook configuration."
+            : "Canonical RFC 8785 digest of native agent hook configuration differs from locked baseline.",
+          before: `${lockedHook.events.join(", ")} (${lockedHook.digest.slice(0, 19)})`,
+          after: `${curHook.events.join(", ")} (${curHook.digest.slice(0, 19)})`,
+        });
+      }
+    }
+
+    for (const [hookKey, curHook] of Object.entries(currentHooks)) {
+      if (!lockedHooks[hookKey]) {
+        drifts.push({
+          kind: "hook-config-added",
+          severity: "high",
+          title: `New unapproved ${curHook.client} hook config added`,
+          subject: `hook:${curHook.client}`,
+          source: hookKey,
+          detail: "Agent hook configuration was not present when canarywire.lock.json was generated.",
+          after: `${curHook.events.join(", ") || "hooks"} (${curHook.digest.slice(0, 19)})`,
+        });
+      }
+    }
+
+    // 5b) `.canarywirerc.json` Policy Fingerprint (`policy`)
+    const currentPolicy = collectControlPlanePolicy({ baseDir: controlBaseDir, display });
+    if (lockfile.policy) {
+      checkedPolicy = true;
+      if (!currentPolicy) {
+        drifts.push({
+          kind: "policy-removed",
+          severity: "critical",
+          title: "Locked .canarywirerc.json security policy was removed",
+          subject: "policy:.canarywirerc.json",
+          source: lockfile.policy.path,
+          detail: "Security policy pinned in canarywire.lock.json is missing from the workspace.",
+          before: lockfile.policy.digest,
+        });
+      } else if (currentPolicy.digest !== lockfile.policy.digest) {
+        drifts.push({
+          kind: "policy-modified",
+          severity: "critical",
+          title: "Control-plane tamper: .canarywirerc.json policy modified without re-locking",
+          subject: "policy:.canarywirerc.json",
+          source: currentPolicy.path,
+          detail:
+            "Canonical RFC 8785 digest of .canarywirerc.json changed (e.g. weakened fsAllowWrite, suppressions, or intentJudge). Re-run `canarywire lock --sign` after reviewing.",
+          before: lockfile.policy.digest,
+          after: currentPolicy.digest,
+        });
+      }
+    } else if (currentPolicy) {
+      drifts.push({
+        kind: "policy-added",
+        severity: "high",
+        title: "New unapproved .canarywirerc.json policy file added",
+        subject: "policy:.canarywirerc.json",
+        source: currentPolicy.path,
+        detail: "Policy file was added after canarywire.lock.json was generated.",
+        after: currentPolicy.digest,
+      });
+    }
+
+    // 5c) Project/Daemon Remote MCP Routes (`routes`)
+    const lockedRoutes = lockfile.routes ?? {};
+    const currentRoutes = collectControlPlaneRoutes({
+      baseDir: controlBaseDir,
+      routesPath: options.routesPath,
+      targetMode: lockfile.targetMode,
+    });
+    checkedRoutes = Object.keys(lockedRoutes).length;
+
+    for (const [slug, lockedRoute] of Object.entries(lockedRoutes)) {
+      const curRoute = currentRoutes[slug];
+      if (!curRoute) {
+        drifts.push({
+          kind: "route-removed",
+          severity: "medium",
+          title: `Locked remote MCP route "/mcp/${slug}" removed`,
+          subject: `route:${slug}`,
+          source: `/mcp/${slug}`,
+          detail: "Previously locked remote proxy route is no longer declared.",
+          before: lockedRoute.upstreamUrl,
+        });
+        continue;
+      }
+      if (curRoute.digest !== lockedRoute.digest) {
+        drifts.push({
+          kind: "route-modified",
+          severity: "high",
+          title: `Locked remote MCP route "/mcp/${slug}" modified`,
+          subject: `route:${slug}`,
+          source: `/mcp/${slug}`,
+          detail: "Upstream URL, enforcement mode, DLP setting, or header fingerprint drifted from lockfile.",
+          before: `${lockedRoute.upstreamUrl} (${lockedRoute.mode})`,
+          after: `${curRoute.upstreamUrl} (${curRoute.mode})`,
+        });
+      }
+    }
+
+    for (const [slug, curRoute] of Object.entries(currentRoutes)) {
+      if (!lockedRoutes[slug]) {
+        drifts.push({
+          kind: "route-added",
+          severity: "high",
+          title: `New unapproved remote MCP route "/mcp/${slug}" added`,
+          subject: `route:${slug}`,
+          source: `/mcp/${slug}`,
+          detail: "Remote MCP route was not present when canarywire.lock.json was generated.",
+          after: `${curRoute.upstreamUrl} (${curRoute.mode})`,
+        });
+      }
+    }
+  }
+
   drifts.sort(
     (a, b) =>
       SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] ||
@@ -660,6 +856,9 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
       checkedPrompts,
       checkedResources,
       checkedFiles: Object.keys(lockfile.files).length,
+      checkedHooks,
+      checkedPolicy,
+      checkedRoutes,
       drifts: drifts.length,
     },
   };
