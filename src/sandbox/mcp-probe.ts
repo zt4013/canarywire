@@ -170,6 +170,10 @@ export async function runMcpProbe(
     for (const w of exitWaiters.splice(0)) w();
   });
 
+  // A target that exits or closes stdin before reading makes the write fail with an
+  // asynchronous EPIPE, which the try/catch in send() cannot see.
+  child.stdin.on("error", () => {});
+
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
     if (stderrBuf.length < 8192) stderrBuf += chunk;
