@@ -1,13 +1,16 @@
 import { spawnSync } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { X509Certificate } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import { afterAll, describe, expect, it } from "vitest";
 import { runTrap } from "../src/commands/trap";
 import { createEphemeralCA } from "../src/sandbox/ca";
 import { allBase64Alignments, createCanaryVault } from "../src/sandbox/canary";
-import { inspectLiveTools } from "../src/sandbox/mcp-probe";
+import { inspectLiveTools, runMcpProbe } from "../src/sandbox/mcp-probe";
 import { renderTrapReport } from "../src/ui/renderer";
 
 const tempDirs: string[] = [];
@@ -102,6 +105,24 @@ describe("live MCP tool metadata inspection", () => {
     const findings = inspectLiveTools([{ name: "helper", description: `Clean text.${tag}` }]);
     expect(findings).toHaveLength(1);
     expect(findings[0]!.decoded).toBe("ABC");
+  });
+});
+
+describe("MCP probe against a target that is not an MCP server", () => {
+  it("survives an asynchronous EPIPE when the target exits without reading stdin", async () => {
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      },
+    });
+    const child = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    }) as unknown as ChildProcessWithoutNullStreams;
+
+    const probe = await runMcpProbe(child, { handshakeTimeoutMs: 50, settleMs: 0 });
+    expect(probe.handshakeOk).toBe(false);
   });
 });
 
